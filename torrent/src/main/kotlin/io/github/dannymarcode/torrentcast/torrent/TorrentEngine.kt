@@ -58,7 +58,7 @@ class TorrentEngine(
     /** For tests, which keep to this machine. */
     private val adjustSettings: (SettingsPack) -> Unit = {},
 ) : Closeable {
-    private val session = SessionManager(true)
+    private val session = SessionManager()
     private val open = ConcurrentHashMap<String, Torrent>()
     private val timer = Executors.newSingleThreadScheduledExecutor { Thread(it, "torrents").apply { isDaemon = true } }
     private var shutdown: ScheduledFuture<*>? = null
@@ -71,15 +71,6 @@ class TorrentEngine(
         folder.listFiles().orEmpty().filter { it.isDirectory && !File(it, PROGRESS).exists() }.forEach { it.deleteRecursively() }
         folder.listFiles().orEmpty().forEach { File(it, DATA).deleteRecursively() }
         session.addListener(object : AlertListener {
-            val t0 = System.nanoTime()
-            override fun types(): IntArray? = null
-            override fun alert(alert: Alert<*>) {
-                val m = alert.message()
-                if (Regex("connect|DISCONN|state|resume|check|peer.*INTEREST|paused|started|add_peer|finished:|sequential|candidates|error|file prio", RegexOption.IGNORE_CASE).containsMatchIn(m) && !Regex("block|PIECE|READ|WRITE|tick|QUEUE").containsMatchIn(m))
-                    println("LT %.2f %s: %s".format((System.nanoTime() - t0) / 1e9, alert.type(), m.take(260)))
-            }
-        })
-        session.addListener(object : AlertListener {
             override fun types() = LISTENING_FOR
             override fun alert(alert: Alert<*>) {
                 val handle = (alert as? TorrentAlert<*>)?.handle() ?: return
@@ -89,14 +80,14 @@ class TorrentEngine(
     }
 
     /** Opens a magnet link. */
-    fun openLink(link: String): Torrent = add(
-        try {
+    fun openLink(link: String): Torrent {
+        val params = try {
             AddTorrentParams.parseMagnetUri(link)
         } catch (e: IllegalArgumentException) {
             throw MediaException("That magnet link isn't valid. It may have been cut off when it was copied.", e)
-        },
-        Links.name(link),
-    )
+        }
+        return add(params, Links.name(link)).also { File(File(folder, it.id), LINK).writeText(link) }
+    }
 
     /** Opens the contents of a .torrent file. */
     fun openFile(contents: ByteArray): Torrent {
@@ -113,7 +104,10 @@ class TorrentEngine(
     @Synchronized fun openSaved(id: String): Torrent {
         open[id]?.let { return it }
         val params = readProgress(id) ?: throw MediaException("That torrent isn't in your list any more.")
-        return add(params, null)
+        // The link names places to look, which may be all there is to go on if it was closed before meeting many others.
+        val link = File(File(folder, id), LINK).takeIf { it.exists() }?.readText()
+        val fromLink = link?.let { runCatching { AddTorrentParams.parseMagnetUri(it) }.getOrNull() }
+        return add(fromLink ?: params, null)
     }
 
     /** Whether to use the network at all. Reading what has already arrived goes on working. */
@@ -427,10 +421,13 @@ class TorrentEngine(
             val done = CountDownLatch(1)
             if (files == null) done.countDown() else saving = done
             streamer.fail("the torrent was closed")
-            synchronized(gate) { handle.pause() }
+            // Before pausing, which hangs up on everyone it should remember.
             save()
             done.await(5, TimeUnit.SECONDS)
-            synchronized(gate) { ended = true }
+            synchronized(gate) {
+                handle.pause()
+                ended = true
+            }
             reading.values.forEach { it.completeExceptionally(IOException("the torrent was closed")) }
             // Opened but never found out what it is, so there's nothing to come back to.
             if (files == null) home.deleteRecursively()
@@ -441,6 +438,7 @@ class TorrentEngine(
         const val PROGRESS = "progress"
         const val NAME = "name"
         const val DATA = "data"
+        const val LINK = "link"
         const val SAVE_EVERY_NANOS = 20_000_000_000L
         val BUSY = setOf(
             org.libtorrent4j.TorrentStatus.State.CHECKING_FILES, org.libtorrent4j.TorrentStatus.State.CHECKING_RESUME_DATA,
