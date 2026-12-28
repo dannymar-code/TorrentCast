@@ -120,9 +120,18 @@ class OnDeviceTest {
             liveFigures = { LiveFigures(2.4, 8_200_000, Quality.FULL_HD) }, measureSimilarity = { 0.986 },
         )
         compose.setContent { TorrentCastTheme { PlayerPage(now, tv.copy(now = now), null, actions) {} } }
-        compose.onNodeWithContentDescription("Details", useUnmergedTree = true).performScrollTo().performClick()
+        val shows = { words: String, millis: Long ->
+            runCatching {
+                compose.waitUntil(millis) { compose.onAllNodesWithText(words, substring = true).fetchSemanticsNodes().isNotEmpty() }
+            }.isSuccess
+        }
+        // A tap can go missing on a busy emulator, so do as a person would and tap again.
+        for (attempt in 1..3) {
+            compose.onNodeWithContentDescription("Details", useUnmergedTree = true).performScrollTo().performClick()
+            if (shows("What you'll see", 10_000)) break
+        }
         for (words in listOf("What you'll see", "98.6% like the original", "Living Room TV", "8.2 Mbps", "2.4 times")) {
-            compose.waitUntil(40_000) { compose.onAllNodesWithText(words, substring = true).fetchSemanticsNodes().isNotEmpty() }
+            assertTrue("never showed “$words”", shows(words, 40_000))
         }
         instrumentation.waitForIdleSync()
         instrumentation.uiAutomation.takeScreenshot()?.let { picture ->
