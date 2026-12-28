@@ -61,6 +61,13 @@ class Streamer(private val pieces: Pieces) {
         }
     }
 
+    /** Makes an earlier file the one being watched again. */
+    fun watch(file: StreamedFile) = lock.withLock {
+        if (main === file) return
+        main = file
+        plan()
+    }
+
     fun arrived(piece: Int) = arrived(listOf(piece))
 
     fun arrived(some: Iterable<Int>) = lock.withLock {

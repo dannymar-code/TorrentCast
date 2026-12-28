@@ -10,6 +10,7 @@ import org.libtorrent4j.SessionParams
 import org.libtorrent4j.SettingsPack
 import org.libtorrent4j.TorrentFlags
 import org.libtorrent4j.TorrentHandle
+import org.libtorrent4j.TorrentInfo
 import org.libtorrent4j.Vectors
 import org.libtorrent4j.alerts.Alert
 import org.libtorrent4j.alerts.AlertType
@@ -23,6 +24,7 @@ import org.libtorrent4j.swig.add_torrent_params
 import org.libtorrent4j.swig.byte_vector
 import org.libtorrent4j.swig.error_code
 import org.libtorrent4j.swig.libtorrent
+import org.libtorrent4j.swig.settings_pack
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
@@ -33,21 +35,6 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import kotlin.math.max
-
-/** A file listed in a torrent. */
-data class TorrentFile(val index: Int, val path: String, val size: Long) {
-    val name: String get() = path.substringAfterLast('/')
-    val isVideo: Boolean get() = extension in VIDEOS
-    val isSubtitle: Boolean get() = extension in SUBTITLES
-    private val extension get() = name.substringAfterLast('.', "").lowercase()
-
-    private companion object {
-        val VIDEOS = setOf(
-            "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "mts", "mpg", "mpeg", "wmv", "flv", "ogv", "divx", "vob", "3gp",
-        )
-        val SUBTITLES = setOf("srt", "ass", "ssa", "vtt")
-    }
-}
 
 /** How a download is going. [rate] is in bytes a second. */
 data class Figures(val peers: Int, val rate: Long)
@@ -108,6 +95,9 @@ class TorrentEngine(
         return add(AddTorrentParams(params), null)
     }
 
+    /** The torrent with this [id] if it is open. Can be called from anywhere. */
+    fun current(id: String): Torrent? = open[id]
+
     /** Opens one that was used before. */
     @Synchronized fun openSaved(id: String): Torrent {
         open[id]?.let { return it }
@@ -137,11 +127,10 @@ class TorrentEngine(
             saved.peers(saved.peers() + asked.peers())
         } ?: asked
         params.savePath = File(home, "data").apply { mkdirs() }.path
-        // Nothing is downloaded until a file has been chosen.
-        params.torrentInfo?.let { params.filePriorities(Priority.array(Priority.IGNORE, it.numFiles())) }
+        params.torrentInfo?.let { info -> params.filePriorities(only(info.numFiles(), setOfNotNull(TorrentFile.likeliest(list(info))?.index))) }
         params.swig().set_piece_priorities(byte_vector())
         params.flags = params.flags
-            .or_(TorrentFlags.DEFAULT_DONT_DOWNLOAD).or_(TorrentFlags.SEQUENTIAL_DOWNLOAD)
+            .or_(TorrentFlags.SEQUENTIAL_DOWNLOAD)
             .and_(TorrentFlags.AUTO_MANAGED.inv())
             .let { if (mayDownload) it.and_(TorrentFlags.PAUSED.inv()) else it.or_(TorrentFlags.PAUSED) }
 
@@ -155,6 +144,14 @@ class TorrentEngine(
             it.lookForFiles()
         }
     }
+
+    private fun list(info: TorrentInfo): List<TorrentFile> {
+        val files = info.files()
+        return (0 until info.numFiles()).filterNot(files::padFileAt).map { TorrentFile(it, files.filePath(it), files.fileSize(it)) }
+    }
+
+    /** Priorities that leave out every file except [wanted]. */
+    private fun only(count: Int, wanted: Set<Int>) = Array(count) { if (it in wanted) Priority.DEFAULT else Priority.IGNORE }
 
     private fun readProgress(id: String): AddTorrentParams? {
         val saved = File(File(folder, id), PROGRESS).takeIf { it.exists() } ?: return null
@@ -173,6 +170,9 @@ class TorrentEngine(
             // Enough to be a good neighbour without getting in the way of the TV.
             uploadRateLimit(500 * 1024)
             stopTrackerTimeout(1)
+            alertQueueSize(10_000)
+            setInteger(settings_pack.int_types.min_reconnect_time.swigValue(), 10)
+            setBoolean(settings_pack.bool_types.close_redundant_connections.swigValue(), false)
             adjustSettings(this)
         }
         session.start(params)
@@ -259,10 +259,14 @@ class TorrentEngine(
             val listed = info.files()
             pieceLength = info.pieceLength()
             offsets = (0 until info.numFiles()).map(listed::fileOffset)
+            val found = list(info)
+            // Begin with the likeliest file while someone chooses. Wanting nothing at all, even for a moment, makes the
+            // client think it has finished, so it hangs up on everyone and doesn't call them back for a while.
+            synchronized(gate) { TorrentFile.likeliest(found)?.let { handle.prioritizeFiles(only(info.numFiles(), setOf(it.index))) } }
             name = info.name()
             home.mkdirs()
             File(home, NAME).writeText(name)
-            files = (0 until info.numFiles()).filterNot(listed::padFileAt).map { TorrentFile(it, listed.filePath(it), listed.fileSize(it)) }
+            files = found
             save()
         }
 
@@ -272,13 +276,17 @@ class TorrentEngine(
          */
         fun stream(file: TorrentFile, main: Boolean = true): Streamer.StreamedFile {
             waitUntilChecked()
-            return synchronized(this) {
-                streams.getOrPut(file.index) {
+            synchronized(this) {
+                streams[file.index]?.let {
+                    if (main) streamer.watch(it)
+                    return it
+                }
+                return streams.getOrPut(file.index) {
                     val chosen = streams.keys + file.index
                     val first = streams.isEmpty()
                     val already = synchronized(gate) {
                         if (ended) throw MediaException("That torrent was closed.")
-                        handle.prioritizeFiles(Array(offsets.size) { if (it in chosen) Priority.DEFAULT else Priority.IGNORE })
+                        handle.prioritizeFiles(only(offsets.size, chosen))
                         if (first) whatIsHere() else emptyList()
                     }
                     if (first) streamer.arrived(already)

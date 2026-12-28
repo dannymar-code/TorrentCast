@@ -137,6 +137,34 @@ class SwarmTest {
         assertFalse("a film that wasn't chosen is left alone", File(work, "phone").walk().any { it.name == "bonus.mkv" && it.length() > 1_000_000 })
     }
 
+    @Test fun `starts quickly and arrives in order`() {
+        makeFiles()
+        val (link, _) = share(bytesPerSecond = 8_000_000)
+        val begun = System.nanoTime()
+        val seconds = { (System.nanoTime() - begun) / 1e9 }
+        val torrent = engine().openLink(link)
+        waitFor("the list of files") { torrent.files != null }
+        println("files known after %.1f s".format(seconds()))
+        // Someone takes a moment to choose.
+        Thread.sleep(2000)
+        val stream = torrent.stream(torrent.files!!.single { it.name == "Night Harbour.mkv" })
+        stream.bytes(0, 100_000)
+        val first = seconds()
+        println("first bytes after %.1f s".format(first))
+        var worst = 0.0
+        while (!stream.isComplete) {
+            val here = stream.progress
+            val unbroken = stream.readyFrom(0).toDouble() / stream.size
+            println("%.1f s: %.0f%% here, %.0f%% without a gap, %.1f MB/s".format(seconds(), here * 100, unbroken * 100, torrent.figures().rate / 1e6))
+            if (here < 0.95) worst = maxOf(worst, here - unbroken)
+            check(seconds() < 60) { "far too slow" }
+            Thread.sleep(500)
+        }
+        println("all here after %.1f s, at worst %.0f%% out of order".format(seconds(), worst * 100))
+        assertTrue("first bytes took $first s", first < 12)
+        assertTrue("$worst was out of order", worst < 0.25)
+    }
+
     @Test fun `a jump is served before what lies between`() {
         val original = makeFiles()
         val (link, _) = share(bytesPerSecond = 6_000_000)
@@ -225,7 +253,9 @@ class SwarmTest {
             val entry = server.publish(stream)
             val begun = System.nanoTime()
             val plan = Planner.plan(tools.probe(entry.sourceUrl()), "film.mkv", DeviceProfile())
-            println("known after %.1f s and %.0f%%".format((System.nanoTime() - begun) / 1e9, stream.progress * 100))
+            val known = (System.nanoTime() - begun) / 1e9
+            println("known after %.1f s and %.0f%%".format(known, stream.progress * 100))
+            assertTrue("it took $known s to look inside", known < 20)
             val session = HlsSession(plan, tools, File(work, "hls"), log, sourceUrl = entry::sourceUrl)
             try {
                 entry.serveSession(session)

@@ -75,6 +75,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.github.dannymarcode.torrentcast.Download
 import io.github.dannymarcode.torrentcast.LiveFigures
 import io.github.dannymarcode.torrentcast.NowPlaying
 import io.github.dannymarcode.torrentcast.Phase
@@ -82,12 +83,16 @@ import io.github.dannymarcode.torrentcast.PlayerState
 import io.github.dannymarcode.torrentcast.R
 import io.github.dannymarcode.torrentcast.Selection
 import io.github.dannymarcode.torrentcast.Subtitles
+import io.github.dannymarcode.torrentcast.TorrentsState
 import io.github.dannymarcode.torrentcast.Tracks
 import io.github.dannymarcode.torrentcast.Video
 import io.github.dannymarcode.torrentcast.core.MediaInfo
 import io.github.dannymarcode.torrentcast.core.Mode
 import io.github.dannymarcode.torrentcast.core.Plan
 import io.github.dannymarcode.torrentcast.core.StreamSettings
+import io.github.dannymarcode.torrentcast.torrentId
+import io.github.dannymarcode.torrentcast.torrent.SavedTorrent
+import io.github.dannymarcode.torrentcast.torrent.TorrentFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -112,11 +117,17 @@ class TorrentCastActions(
     /** Slow, so not for the main thread. */
     val measureSimilarity: () -> Double? = { null },
     val recentActivity: () -> String = { "" },
+    val openLink: (String) -> Unit = {},
+    val chooseVideo: (TorrentFile) -> Unit = {},
+    val dismissTorrent: () -> Unit = {},
+    val openSaved: (SavedTorrent) -> Unit = {},
+    val deleteSaved: (SavedTorrent) -> Unit = {},
 )
 
 @Composable
 fun TorrentCastScreen(
     state: PlayerState,
+    torrents: TorrentsState,
     videos: List<Video>?,
     canReadVideos: Boolean,
     actions: TorrentCastActions,
@@ -147,19 +158,16 @@ fun TorrentCastScreen(
             state.castProblem?.let {
                 Text(it, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
             }
-            when {
-                !canReadVideos -> EmptyList(
-                    "Let TorrentCast see your videos to list them here. You can also open a single file instead.",
-                    "Allow access" to actions.allowVideos, "Browse files" to actions.browse,
-                )
-                videos == null -> Unit
-                videos.isEmpty() -> EmptyList(
-                    "No videos found on this phone. If yours is somewhere unusual, browse to it.",
-                    "Browse files" to actions.browse,
-                )
-                else -> VideoList(videos, actions.select)
-            }
+            Home(torrents.saved, videos, canReadVideos, actions)
         }
+    }
+
+    torrents.browsing?.let { browsing ->
+        ModalBottomSheet(
+            onDismissRequest = actions.dismissTorrent,
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        ) { BrowsingDetails(browsing, actions.chooseVideo) }
     }
 
     state.selection?.let { selection ->
@@ -167,7 +175,7 @@ fun TorrentCastScreen(
             onDismissRequest = actions.dismissSelection,
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-        ) { SelectionDetails(selection, state, actions) }
+        ) { SelectionDetails(selection, state, torrents.download?.takeIf { it.torrent == selection.video.torrentId }, actions) }
     }
 
     AnimatedVisibility(playerOpen && now != null, enter = slideInVertically { it }, exit = slideOutVertically { it }) {
@@ -175,15 +183,17 @@ fun TorrentCastScreen(
         // Keeps the last contents on screen while sliding away.
         var shown by remember { mutableStateOf(now) }
         if (now != null) shown = now
-        shown?.let { PlayerPage(it, state, actions) { playerOpen = false } }
+        shown?.let { playing ->
+            PlayerPage(playing, state, torrents.download?.takeIf { it.torrent == playing.video.torrentId }, actions) { playerOpen = false }
+        }
     }
 }
 
 @Composable
 private fun EmptyList(message: String, vararg buttons: Pair<String, () -> Unit>) {
     Column(
-        Modifier.fillMaxSize().padding(32.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+        Modifier.fillMaxWidth().padding(32.dp, 24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(message, textAlign = TextAlign.Center, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -194,12 +204,29 @@ private fun EmptyList(message: String, vararg buttons: Pair<String, () -> Unit>)
 }
 
 @Composable
-private fun VideoList(videos: List<Video>, onSelect: (Video) -> Unit) {
+private fun Home(saved: List<SavedTorrent>, onPhone: List<Video>?, canReadVideos: Boolean, actions: TorrentCastActions) {
+    val videos = onPhone.orEmpty()
     var search by rememberSaveable { mutableStateOf("") }
     val shown = remember(videos, search) {
         videos.filter { search.isBlank() || it.fileName.contains(search.trim(), true) || it.folder.contains(search.trim(), true) }
     }
     LazyColumn(contentPadding = PaddingValues(bottom = 16.dp)) {
+        item { LinkBox(actions.openLink) }
+        if (saved.isNotEmpty()) {
+            item { SectionTitle("Torrents") }
+            items(saved, key = { it.id }) { SavedTorrentRow(it, { actions.openSaved(it) }) { actions.deleteSaved(it) } }
+        }
+        item { SectionTitle("On this phone") }
+        if (!canReadVideos) item {
+            EmptyList(
+                "Let TorrentCast see your videos to list them here. You can also open a single file instead.",
+                "Allow access" to actions.allowVideos, "Browse files" to actions.browse,
+            )
+        }
+        if (canReadVideos && onPhone?.isEmpty() == true) item {
+            EmptyList("No videos found on this phone. If yours is somewhere unusual, browse to it.", "Browse files" to actions.browse)
+        }
+        if (!canReadVideos || videos.isEmpty()) return@LazyColumn
         item {
             OutlinedTextField(
                 search, { search = it }, Modifier.fillMaxWidth().padding(16.dp, 4.dp, 16.dp, 8.dp),
@@ -213,7 +240,7 @@ private fun VideoList(videos: List<Video>, onSelect: (Video) -> Unit) {
         }
         items(shown, key = { it.uri.toString() }) { video ->
             Row(
-                Modifier.fillMaxWidth().clickable { onSelect(video) }.padding(16.dp, 8.dp),
+                Modifier.fillMaxWidth().clickable { actions.select(video) }.padding(16.dp, 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically,
             ) {
                 Thumbnail(video, Modifier.width(112.dp).aspectRatio(16f / 9))
@@ -255,7 +282,7 @@ private fun Thumbnail(video: Video, modifier: Modifier) {
 }
 
 @Composable
-fun SelectionDetails(selection: Selection, state: PlayerState, actions: TorrentCastActions) {
+fun SelectionDetails(selection: Selection, state: PlayerState, download: Download?, actions: TorrentCastActions) {
     val device = state.device
     val info = selection.info
     Column(
@@ -265,9 +292,12 @@ fun SelectionDetails(selection: Selection, state: PlayerState, actions: TorrentC
         Text(selection.video.title, style = MaterialTheme.typography.titleLarge, maxLines = 3, overflow = TextOverflow.Ellipsis)
         when {
             selection.error != null -> Text(selection.error, color = MaterialTheme.colorScheme.error)
-            info == null -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
-                Text("Checking the file")
+            info == null -> {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+                    Text(if (selection.video.torrentId == null) "Checking the file" else "Downloading the beginning")
+                }
+                DownloadLine(download)
             }
             else -> {
                 val facts = listOfNotNull(
@@ -275,9 +305,10 @@ fun SelectionDetails(selection: Selection, state: PlayerState, actions: TorrentC
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(facts.joinToString(" · "), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    DownloadLine(download)
                     selection.plan?.let { HowItPlays(it, selection.video, state, null, actions) }
                 }
-                TrackPickers(info, selection.tracks, actions.changeSelection, actions.pickSubtitles)
+                TrackPickers(info, selection.video, download, selection.tracks, actions.changeSelection, actions.pickSubtitles)
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     val where = if (device == null) "Choose a TV and play" else "Play on $device"
                     if (selection.resumeAtMs > 0) {
@@ -298,7 +329,7 @@ fun SelectionDetails(selection: Selection, state: PlayerState, actions: TorrentC
 
 @Composable
 private fun TrackPickers(
-    info: MediaInfo, tracks: Tracks, onChange: (Tracks) -> Unit, pickFile: ((Subtitles.External) -> Unit) -> Unit,
+    info: MediaInfo, video: Video, download: Download?, tracks: Tracks, onChange: (Tracks) -> Unit, pickFile: ((Subtitles.External) -> Unit) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (info.audio.size > 1) {
@@ -307,14 +338,21 @@ private fun TrackPickers(
                 info.audio.mapIndexed { i, track -> label(track, i) to { onChange(tracks.copy(audio = track)) } },
             )
         }
+        // They are spread through the whole file, so they can't be read until all of it is here.
+        val stillComing = video.torrentId != null && download?.complete != true
         val choices = buildList {
             add("Off" to { onChange(tracks.copy(subtitles = Subtitles.Off)) })
+            video.subtitles.forEach { add(it.name to { onChange(tracks.copy(subtitles = it)) }) }
             info.subtitles.forEachIndexed { i, track ->
-                add(label(track, i) to { onChange(tracks.copy(subtitles = Subtitles.Embedded(track))) })
+                if (!track.isText || !stillComing) add(label(track, i) to { onChange(tracks.copy(subtitles = Subtitles.Embedded(track))) })
             }
             add("Choose a subtitle file" to { pickFile { onChange(tracks.copy(subtitles = it)) } })
         }
         Picker("Subtitles", label(tracks.subtitles, info.subtitles), choices)
+        if (stillComing && info.subtitles.any { it.isText }) Text(
+            "The subtitles inside this video can be chosen once it has finished downloading.",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 
@@ -379,7 +417,7 @@ private fun PlayPause(phase: Phase, onClick: () -> Unit) = IconButton(onClick) {
 }
 
 @Composable
-fun PlayerPage(now: NowPlaying, state: PlayerState, actions: TorrentCastActions, onClose: () -> Unit) {
+fun PlayerPage(now: NowPlaying, state: PlayerState, download: Download?, actions: TorrentCastActions, onClose: () -> Unit) {
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Column(
             Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 8.dp),
@@ -396,6 +434,7 @@ fun PlayerPage(now: NowPlaying, state: PlayerState, actions: TorrentCastActions,
                     status(now, state.device),
                     color = if (now.phase == Phase.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (now.phase != Phase.FAILED) DownloadLine(download)
             }
 
             if (now.phase == Phase.FAILED) {
@@ -431,7 +470,7 @@ fun PlayerPage(now: NowPlaying, state: PlayerState, actions: TorrentCastActions,
                     Slider(state.volume, actions.setVolume, Modifier.weight(1f).semantics { contentDescription = "TV volume" })
                 }
             }
-            now.info?.let { TrackPickers(it, now.tracks, actions.changeTracks, actions.pickSubtitles) }
+            now.info?.let { TrackPickers(it, now.video, download, now.tracks, actions.changeTracks, actions.pickSubtitles) }
             now.plan?.let { plan ->
                 Column {
                     HowItPlays(plan, now.video, state, now, actions)

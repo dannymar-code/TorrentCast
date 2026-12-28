@@ -213,7 +213,8 @@ private fun AboutDialog(recentActivity: () -> String, onClose: () -> Unit) {
                 }) { Text(if (copied) "Copied" else "Copy report") }
                 Text(
                     "Includes FFmpeg and x264, under the GNU General Public License version 2 or later, and dav1d, under the " +
-                        "BSD 2-Clause licence. How they are built is in the project on GitHub.",
+                        "BSD 2-Clause licence. How they are built is in the project on GitHub. Torrents are handled by libtorrent, under the " +
+                        "BSD 3-Clause licence, and libtorrent4j, under the MIT licence.",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }

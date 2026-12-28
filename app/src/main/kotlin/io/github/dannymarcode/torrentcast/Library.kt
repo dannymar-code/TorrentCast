@@ -18,6 +18,8 @@ data class Video(
     /** 0 when Android doesn't know. */
     val durationMs: Long = 0,
     val folder: String = "",
+    /** Subtitle files that came along with it in a torrent. */
+    val subtitles: List<Subtitles.External> = emptyList(),
 ) {
     val title: String get() = fileName.substringBeforeLast('.')
 }

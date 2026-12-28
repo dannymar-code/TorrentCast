@@ -12,11 +12,13 @@ import io.github.dannymarcode.torrentcast.core.HlsSession
 import io.github.dannymarcode.torrentcast.core.MediaException
 import io.github.dannymarcode.torrentcast.core.MediaInfo
 import io.github.dannymarcode.torrentcast.core.MediaServer
+import io.github.dannymarcode.torrentcast.core.MediaSource
 import io.github.dannymarcode.torrentcast.core.Mode
 import io.github.dannymarcode.torrentcast.core.Plan
 import io.github.dannymarcode.torrentcast.core.Planner
 import io.github.dannymarcode.torrentcast.core.StreamSettings
 import io.github.dannymarcode.torrentcast.core.Tools
+import io.github.dannymarcode.torrentcast.torrent.Streamer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -48,7 +50,7 @@ import kotlin.math.abs
  * automatically: original file, then repackaged, then converted.
  * Everything here runs on the main thread unless it says otherwise.
  */
-class Player(private val context: Context) {
+class Player(private val context: Context, private val log: ActivityLog, private val torrents: Torrents) {
     private val scope: CoroutineScope = MainScope()
     private val server = MediaServer()
     private val native = File(context.applicationInfo.nativeLibraryDir)
@@ -75,14 +77,15 @@ class Player(private val context: Context) {
     private var jumpJob: Job? = null
     private var stallJob: Job? = null
     private var recoveries = 0
-    private val log = ActivityLog(File(context.filesDir, "report.txt"))
 
     /** Where a jump is heading. The TV keeps reporting the old place until it gets there. */
     private var jumpingTo: Long? = null
     private var jumpSentAt = Long.MAX_VALUE
 
     /** One try at playing a video in one particular way. */
-    private class Attempt(val entry: MediaServer.Entry, val folder: File) {
+    private class Attempt(val entry: MediaServer.Entry, val folder: File, source: MediaSource) {
+        /** Set if the video is in a torrent, so some of it may still be on its way. */
+        val stream = source as? Streamer.StreamedFile
         var plan: Plan? = null
         var url: String? = null
         var failed = false
@@ -93,7 +96,8 @@ class Player(private val context: Context) {
         var lastStatus: TvStatus? = null
         @Volatile var session: HlsSession? = null
             private set
-        private var closed = false
+        @Volatile var closed = false
+            private set
 
         @Synchronized fun use(session: HlsSession) {
             if (closed) {
@@ -123,6 +127,8 @@ class Player(private val context: Context) {
         }
     }
 
+    private fun source(video: Video): MediaSource = if (video.torrentId != null) torrents.source(video.uri) else ContentSource(context, video.uri)
+
     // ---- Choosing a video ----
 
     fun select(video: Video) {
@@ -131,10 +137,12 @@ class Player(private val context: Context) {
         selectJob = scope.launch {
             val result = runCatching {
                 withContext(Dispatchers.IO) {
-                    val entry = server.publish(ContentSource(context, video.uri))
+                    val source = source(video)
+                    val complete = (source as? Streamer.StreamedFile)?.isComplete != false
+                    val entry = server.publish(source)
                     try {
                         val info = tools.probe(entry.sourceUrl())
-                        info to Planner.plan(info, video.fileName, deviceProfile(), settings = usualSettings())
+                        Triple(info, Planner.plan(info, video.fileName, deviceProfile(), settings = usualSettings()), complete)
                     } finally {
                         entry.withdraw()
                     }
@@ -145,13 +153,13 @@ class Player(private val context: Context) {
                 val selection = state.selection?.takeIf { it.video == video } ?: return@update state
                 state.copy(
                     selection = result.fold(
-                        onSuccess = { (info, plan) ->
+                        onSuccess = { (info, plan, complete) ->
                             selection.copy(
-                                info = info, plan = plan, tracks = Tracks(info.defaultAudio, defaultSubtitles(info)),
+                                info = info, plan = plan, tracks = Tracks(info.defaultAudio, if (complete) defaultSubtitles(info) else Subtitles.Off),
                                 resumeAtMs = savedPosition(video, info),
                             )
                         },
-                        onFailure = { selection.copy(error = explain(it)) },
+                        onFailure = { selection.copy(error = torrents.problem(video) ?: explain(it)) },
                     ),
                 )
             }
@@ -279,6 +287,7 @@ class Player(private val context: Context) {
         jumpJob?.cancel()
         val session = current.session
         val plan = current.plan
+        current.stream?.prepareFor(current.stream.at(target, now.durationMs))
         if (session == null || plan == null) {
             sendJump(target)
             return
@@ -351,8 +360,8 @@ class Player(private val context: Context) {
                 val address = (tv ?: throw MediaException("Connect to a TV first.")).address
                 val host = withContext(Dispatchers.IO) { address?.let(MediaServer::addressFacing) }
                     ?: throw MediaException("Your phone isn't on Wi-Fi. Join the same network as your TV and try again.")
-                val source = withContext(Dispatchers.IO) { ContentSource(context, video.uri) }
-                val current = Attempt(server.publish(source), File(workFolder, System.nanoTime().toString()))
+                val source = withContext(Dispatchers.IO) { source(video) }
+                val current = Attempt(server.publish(source), File(workFolder, System.nanoTime().toString()), source)
                 attempt = current
                 withContext(Dispatchers.IO) { prepare(current, video, known, tracks, fromMs, atLeast, settings) }
                 load(current, video, tracks, host, fromMs)
@@ -393,11 +402,14 @@ class Player(private val context: Context) {
         val entry = current.entry
         val device = deviceProfile()
         var info = known ?: tools.probe(entry.sourceUrl())
-        val embedded = (tracks.subtitles as? Subtitles.Embedded)?.track
+        val stream = current.stream
+        // Text subtitles are spread through the whole file, so they have to wait until all of it is here.
+        val chosen = if ((tracks.subtitles as? Subtitles.Embedded)?.track?.isText == true && stream?.isComplete == false) Subtitles.Off else tracks.subtitles
+        val embedded = (chosen as? Subtitles.Embedded)?.track
         val burnIn = embedded?.takeIf { !it.isText }
         val audio = info.audio.firstOrNull { it.index == tracks.audio?.index } ?: info.defaultAudio
 
-        if (atLeast < Mode.CONVERT && burnIn == null && Planner.needsScan(info, device, settings)) {
+        if (atLeast < Mode.CONVERT && burnIn == null && stream?.isComplete != false && Planner.needsScan(info, device, settings)) {
             say("Reading the whole file. This can take a minute")
             info = tools.probe(entry.sourceUrl(), scan = true)
         }
@@ -407,16 +419,18 @@ class Player(private val context: Context) {
         // Enough to see how it got going, plus anything that goes wrong later.
         val requests = AtomicInteger()
         entry.onRequest = { what, status -> if (requests.incrementAndGet() <= 12 || status != 200) log.add("TV asked for $what: $status") }
-        updateNow { it.copy(info = info, plan = plan, durationMs = info.durationMs, tracks = tracks.copy(audio = audio)) }
+        updateNow { it.copy(info = info, plan = plan, durationMs = info.durationMs, tracks = Tracks(audio, chosen)) }
 
         if (embedded?.isText == true) {
             say("Getting the subtitles")
             val file = File(current.folder, "subtitles.vtt")
             tools.extractSubtitles(entry.sourceUrl(), embedded.index, file)
             entry.serveSubtitles(file)
-        } else if (tracks.subtitles is Subtitles.External) {
-            entry.serveSubtitles(convertSubtitles(tracks.subtitles.uri, current.folder))
+        } else if (chosen is Subtitles.External) {
+            if (stream != null) say("Getting the subtitles")
+            entry.serveSubtitles(convertSubtitles(chosen, current.folder))
         }
+        if (stream != null) waitForEnough(current, stream, video, info, fromMs)
 
         if (plan.mode == Mode.DIRECT) {
             entry.serveDirect(plan.contentType)
@@ -430,6 +444,43 @@ class Player(private val context: Context) {
             }
         }
     }
+
+    /**
+     * Waits until enough of a torrent has arrived to start playing without stopping again straight
+     * away. The slower it comes in compared with how fast it plays, the longer the head start.
+     */
+    private fun waitForEnough(current: Attempt, stream: Streamer.StreamedFile, video: Video, info: MediaInfo, fromMs: Long) {
+        val perSecond = (stream.size / info.duration).coerceAtLeast(1.0)
+        // Data for a moment isn't exactly where its share of the time would suggest.
+        val from = (stream.at(fromMs, info.durationMs) - (perSecond * 4).toLong()).coerceAtLeast(0)
+        stream.prepareFor(from)
+        while (true) {
+            if (current.closed) throw MediaException("Cancelled")
+            torrents.problem(video)?.let { throw MediaException(it) }
+            val figures = torrents.figures(video)
+            val seconds = if (figures.rate > perSecond * 1.5) 16 else if (figures.rate > perSecond) 30 else 60
+            val needed = minOf(stream.size - from, (perSecond * seconds).toLong() + 1_000_000)
+            val ready = stream.readyFrom(from)
+            if (ready >= needed) break
+            val speed = if (figures.peers == 0) "looking for others who have it" else "%.1f MB/s".format(figures.rate / 1e6)
+            say("Downloading enough to start: ${ready * 100 / needed}%, $speed")
+            Thread.sleep(300)
+        }
+        log.add("%.0f%% downloaded when starting".format(stream.progress * 100))
+    }
+
+    /** Whether the TV has caught up with the download, or is about to. */
+    private fun hasCaughtUp(current: Attempt): Boolean {
+        val stream = current.stream ?: return false
+        val now = state.value.now ?: return false
+        if (now.durationMs <= 0) return false
+        val at = stream.at(now.positionMs, now.durationMs)
+        val tenSeconds = stream.size * 10_000 / now.durationMs
+        return stream.readyFrom(at) < minOf(tenSeconds, stream.size - at)
+    }
+
+    private fun Streamer.StreamedFile.at(positionMs: Long, durationMs: Long): Long =
+        if (durationMs <= 0) 0 else (size.toDouble() * positionMs / durationMs).toLong().coerceIn(0, size)
 
     private fun load(current: Attempt, video: Video, tracks: Tracks, host: String, fromMs: Long) {
         if (current !== attempt) return
@@ -464,10 +515,11 @@ class Player(private val context: Context) {
         Log.w(TAG, "TV rejected ${mode.name}: $reason")
         log.add("TV rejected ${mode.name}: $reason")
         when {
+            current.entry.contacted && waitAndCarryOn(current) -> Unit
             !current.entry.contacted -> fail(
                 MediaException(
                     "Your TV couldn't reach your phone. Check they're on the same Wi-Fi (not a guest network) " +
-                        "and turn off any VPN.",
+                        "and turn off any VPN, or let it reach your local network.",
                 ),
             )
             backToAutomatic("TV rejected it") -> Unit
@@ -479,6 +531,15 @@ class Player(private val context: Context) {
         }
     }
 
+    /** If the TV gave up only because the download fell behind, starts again from there once there is enough. */
+    private fun waitAndCarryOn(current: Attempt): Boolean {
+        val now = state.value.now ?: return false
+        if (!hasCaughtUp(current)) return false
+        log.add("the download fell behind at ${now.positionMs / 1000} s")
+        start(now.video, now.info, now.tracks, now.positionMs, now.mode ?: Mode.DIRECT, now.settings, WAITING)
+        return true
+    }
+
     /** The video ended long before it should have. Never just close without a word. */
     private fun stoppedEarly(current: Attempt, reason: String) {
         if (current !== attempt || current.failed) return
@@ -486,6 +547,7 @@ class Player(private val context: Context) {
         val now = state.value.now ?: return
         log.add("TV stopped early: $reason")
         when {
+            waitAndCarryOn(current) -> Unit
             backToAutomatic("TV stopped early") -> Unit
             recoveries < 2 -> {
                 recoveries++
@@ -503,7 +565,7 @@ class Player(private val context: Context) {
         log.add("failed: $error ${error.cause?.message.orEmpty().takeLast(300)}")
         tryingExtras(false)
         closeAttempt()
-        updateNow { it.copy(phase = Phase.FAILED, message = explain(error)) }
+        updateNow { it.copy(phase = Phase.FAILED, message = torrents.problem(it.video) ?: explain(error)) }
     }
 
     private fun say(message: String) = updateNow { if (it.phase == Phase.PREPARING) it.copy(message = message) else it }
@@ -519,9 +581,27 @@ class Player(private val context: Context) {
             "Something went wrong in TorrentCast. Please report this: ${error.javaClass.simpleName}, ${error.message}"
         }
 
+    private fun readSubtitles(uri: Uri): ByteArray {
+        if (uri.scheme != "torrent") return context.contentResolver.openInputStream(uri)!!.use { it.readBytes() }
+        val source = torrents.source(uri)
+        check(source.size < 20_000_000)
+        val until = SystemClock.elapsedRealtime() + 60_000
+        source.open { SystemClock.elapsedRealtime() < until }.use { reader ->
+            val all = ByteArray(source.size.toInt())
+            val some = ByteArray(64 * 1024)
+            var done = 0
+            while (done < all.size) {
+                val count = reader.read(done.toLong(), some, minOf(some.size, all.size - done))
+                some.copyInto(all, done, 0, count)
+                done += count
+            }
+            return all
+        }
+    }
+
     /** Subtitle files are often in an old Windows encoding, so fall back to that when they aren't UTF-8. */
-    private fun convertSubtitles(uri: Uri, folder: File): File {
-        val bytes = runCatching { context.contentResolver.openInputStream(uri)!!.use { it.readBytes() } }
+    private fun convertSubtitles(subtitles: Subtitles.External, folder: File): File {
+        val bytes = runCatching { readSubtitles(subtitles.uri) }
             .getOrElse { throw MediaException("That subtitle file couldn't be opened.", it) }
         val hasUtf16Mark = bytes.size > 1 && (bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte() || bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte())
         val text = if (hasUtf16Mark) {
@@ -603,10 +683,12 @@ class Player(private val context: Context) {
         current.lastStatus = status
         watchForStall(current, status)
         when (status) {
-            TvStatus.BUFFERING -> updateNow { it.copy(phase = Phase.BUFFERING) }
+            TvStatus.BUFFERING -> updateNow {
+                it.copy(phase = Phase.BUFFERING, message = if (it.message.isEmpty() && hasCaughtUp(current)) WAITING else it.message)
+            }
             TvStatus.PLAYING -> {
                 if (current.playedAt == 0L) current.playedAt = SystemClock.elapsedRealtime()
-                updateNow { it.copy(phase = Phase.PLAYING) }
+                updateNow { it.copy(phase = Phase.PLAYING, message = if (it.message == WAITING) "" else it.message) }
             }
             TvStatus.PAUSED -> updateNow { it.copy(phase = Phase.PAUSED) }
             TvStatus.FAILED -> rejected(current, "playback error")
@@ -640,6 +722,12 @@ class Player(private val context: Context) {
         if (stallJob != null) return
         stallJob = scope.launch {
             delay(STALL_MS)
+            // Sending it again wouldn't make the download any faster.
+            while (hasCaughtUp(current)) {
+                updateNow { if (it.phase == Phase.BUFFERING) it.copy(message = WAITING) else it }
+                delay(1000)
+                if (!hasCaughtUp(current)) delay(STALL_MS)
+            }
             val now = state.value.now ?: return@launch
             if (current !== attempt || recoveries >= 2 || jumpJob?.isActive == true) return@launch
             if (backToAutomatic("TV stuck loading")) return@launch
@@ -673,6 +761,7 @@ class Player(private val context: Context) {
         const val EASE_OFF = "ease off"
         const val TRYING_EXTRAS = "trying extras"
         const val STALL_MS = 25_000L
+        const val WAITING = "Waiting for more to download"
         val cleanup = Executors.newSingleThreadExecutor()
     }
 }

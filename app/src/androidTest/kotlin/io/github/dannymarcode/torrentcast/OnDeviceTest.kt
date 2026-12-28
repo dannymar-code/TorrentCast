@@ -101,14 +101,14 @@ class OnDeviceTest {
             video, info, Tracks(info.audio[0], Subtitles.Embedded(info.subtitles[0])), Phase.PLAYING,
             plan = plan, positionMs = 2_520_000, durationMs = 6_960_000,
         )
-        compose.setContent { TorrentCastTheme { PlayerPage(now, tv.copy(now = now), TorrentCastActions()) {} } }
+        compose.setContent { TorrentCastTheme { PlayerPage(now, tv.copy(now = now), null, TorrentCastActions()) {} } }
         screenshot("player")
     }
 
     @Test fun showsDetails() {
         val selection = Selection(video, info, plan, Tracks(info.audio[0]), resumeAtMs = 2_520_000)
         compose.setContent {
-            TorrentCastTheme { androidx.compose.material3.Surface { SelectionDetails(selection, tv, TorrentCastActions()) } }
+            TorrentCastTheme { androidx.compose.material3.Surface { SelectionDetails(selection, tv, null, TorrentCastActions()) } }
         }
         screenshot("details")
     }
@@ -119,7 +119,7 @@ class OnDeviceTest {
         val actions = TorrentCastActions(
             liveFigures = { LiveFigures(2.4, 8_200_000, Quality.FULL_HD) }, measureSimilarity = { 0.986 },
         )
-        compose.setContent { TorrentCastTheme { PlayerPage(now, tv.copy(now = now), actions) {} } }
+        compose.setContent { TorrentCastTheme { PlayerPage(now, tv.copy(now = now), null, actions) {} } }
         compose.onNodeWithContentDescription("Details", useUnmergedTree = true).performScrollTo().performClick()
         for (words in listOf("What you'll see", "98.6% like the original", "Living Room TV", "8.2 Mbps", "2.4 times")) {
             compose.waitUntil(40_000) { compose.onAllNodesWithText(words, substring = true).fetchSemanticsNodes().isNotEmpty() }
@@ -138,7 +138,7 @@ class OnDeviceTest {
         )
         var applied: StreamSettings? = null
         compose.setContent {
-            TorrentCastTheme { PlayerPage(now, tv.copy(now = now), TorrentCastActions(changeSettings = { applied = it })) {} }
+            TorrentCastTheme { PlayerPage(now, tv.copy(now = now), null, TorrentCastActions(changeSettings = { applied = it })) {} }
         }
         compose.onNodeWithContentDescription("Stream settings").performScrollTo().performClick()
         compose.onNodeWithText("Automatic (H.264)").assertIsSelected()

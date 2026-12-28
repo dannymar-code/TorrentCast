@@ -7,12 +7,22 @@ import com.google.android.gms.cast.framework.CastOptions
 import com.google.android.gms.cast.framework.OptionsProvider
 import com.google.android.gms.cast.framework.SessionProvider
 import com.google.android.gms.cast.framework.media.CastMediaOptions
+import io.github.dannymarcode.torrentcast.core.ActivityLog
+import java.io.File
 
 class TorrentCastApp : Application() {
-    val player by lazy { Player(this).also { CastConnection(this, it).open() } }
+    private val log by lazy { ActivityLog(File(filesDir, "report.txt")) }
+    val torrents by lazy { Torrents(this, log) }
+    val player by lazy {
+        Player(this, log, torrents).also {
+            torrents.attach(it)
+            CastConnection(this, it).open()
+        }
+    }
 }
 
 val Context.player: Player get() = (applicationContext as TorrentCastApp).player
+val Context.torrents: Torrents get() = (applicationContext as TorrentCastApp).torrents
 
 /** Read by the Cast SDK, through the manifest. */
 class CastOptionsProvider : OptionsProvider {

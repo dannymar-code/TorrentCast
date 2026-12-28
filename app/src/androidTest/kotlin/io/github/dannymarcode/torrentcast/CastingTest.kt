@@ -1,5 +1,6 @@
 package io.github.dannymarcode.torrentcast
 
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Looper
 import android.os.ParcelFileDescriptor
@@ -20,11 +21,17 @@ import org.junit.Assume.assumeFalse
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.libtorrent4j.SessionManager
+import org.libtorrent4j.SessionParams
+import org.libtorrent4j.SettingsPack
+import org.libtorrent4j.TorrentBuilder
+import org.libtorrent4j.TorrentInfo
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
+import java.net.ServerSocket
 import java.net.URL
 import kotlin.concurrent.thread
 
@@ -173,6 +180,120 @@ class CastingTest {
     }
 
     private fun mode() = player.state.value.now?.mode
+
+    // ---- Torrents ----
+
+    /** Shares some of the test videos from inside this app, and gives the magnet link to them. Nothing leaves the phone. */
+    private fun share(bytesPerSecond: Int, vararg assets: String, use: (String) -> Unit) {
+        val home = File(context.cacheDir, "shared/Harbour Nights").apply { deleteRecursively(); mkdirs() }
+        for (asset in assets) instrumentation.context.assets.open(asset).use { input -> File(home, asset).outputStream().use { input.copyTo(it) } }
+        File(home, "h264_ac3.srt").writeText("1\n00:00:01,000 --> 00:00:04,000\nHello from beside the film\n")
+        val port = ServerSocket(0).use { it.localPort }
+        val seeder = SessionManager()
+        val settings = SettingsPack().listenInterfaces("127.0.0.1:$port")
+        settings.setEnableDht(false)
+        settings.setEnableLsd(false)
+        seeder.start(SessionParams(settings))
+        try {
+            val info = TorrentInfo(TorrentBuilder().path(home).pieceSize(128 * 1024).generate().entry().bencode())
+            seeder.download(info, home.parentFile)
+            var handle = seeder.find(info.infoHash())
+            while (handle == null || !handle.status(true).isSeeding) {
+                Thread.sleep(100)
+                handle = seeder.find(info.infoHash())
+            }
+            handle.uploadLimit = bytesPerSecond
+            use("magnet:?xt=urn:btih:${info.infoHashes().v1.toHex()}&dn=Harbour+Nights&x.pe=127.0.0.1:$port")
+        } finally {
+            seeder.stop()
+        }
+    }
+
+    private fun waitForTorrents(what: String, condition: (TorrentsState) -> Boolean): TorrentsState {
+        val end = System.currentTimeMillis() + 40_000
+        while (true) {
+            val state = context.torrents.state.value
+            if (condition(state)) return state
+            check(state.browsing?.problem == null) { "Failed waiting for $what: ${state.browsing?.problem}\n${player.recentActivity()}" }
+            check(System.currentTimeMillis() < end) { "Gave up waiting for $what. State: $state\n${player.recentActivity()}" }
+            Thread.sleep(100)
+        }
+    }
+
+    private fun screenshot(name: String) {
+        Thread.sleep(1000)
+        instrumentation.uiAutomation.takeScreenshot()?.let { picture ->
+            File(context.getExternalFilesDir(null), "$name.png").outputStream().use { picture.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        }
+    }
+
+    @Test fun castsFromAMagnetLinkWhileItDownloads() = share(1_500_000, "h264_ac3.mkv", "hevc_dts.mkv", "plain.mp4") { link ->
+        val torrents = context.torrents
+        val begun = System.currentTimeMillis()
+        onMain { torrents.openText("Have a look at $link") }
+        val found = waitForTorrents("the list of videos") { it.browsing?.videos != null }.browsing!!
+        screenshot("torrent-files")
+        assertEquals("Harbour Nights", found.title)
+        assertEquals(listOf("h264_ac3.mkv", "hevc_dts.mkv", "plain.mp4"), found.videos!!.map { it.name })
+
+        onMain { torrents.choose(found.videos!!.first()) }
+        waitFor("the film to be checked") { it.selection?.info != null || it.selection?.error != null }
+        val selection = player.state.value.selection!!
+        assertNull(selection.error)
+        screenshot("torrent-details")
+        onMain { player.changeSelection(selection.tracks.copy(subtitles = selection.video.subtitles.single())) }
+        onMain { player.playSelection(fromStart = true) }
+        waitFor("the film to play") { it.now?.phase == Phase.PLAYING }
+        assertNull(tv.problem)
+        val download = waitForTorrents("download figures") { it.download != null }.download!!
+        Log.i("TorrentCastTest", "magnet link to TV in ${System.currentTimeMillis() - begun} ms as ${mode()}, $download")
+        assertEquals(Mode.REPACKAGE, mode())
+        assertTrue(tv.subtitles!!, "Hello from beside the film" in tv.subtitles!!)
+        screenshot("torrent-playing")
+
+        onMain { player.seekTo(15_000) }
+        waitFor("a jump") { tv.seeks == 1 && it.now?.phase == Phase.PLAYING }
+        assertNull(tv.problem)
+        waitForTorrents("the whole film") { it.download?.complete == true }
+
+        onMain { player.stop() }
+        val saved = waitForTorrents("the torrent to be listed") { it.saved.isNotEmpty() }.saved.single()
+        assertEquals("Harbour Nights", saved.name)
+        assertTrue("${saved.bytes}", saved.bytes > 500_000)
+        screenshot("torrent-saved")
+
+        // Playing it again needs nobody else.
+        onMain { torrents.openSaved(saved) }
+        waitForTorrents("the list again") { it.browsing?.videos != null }
+        onMain { torrents.choose(found.videos!!.first()) }
+        waitFor("the film to be checked again") { it.selection?.info != null || it.selection?.error != null }
+        assertNull(player.state.value.selection!!.error)
+        onMain {
+            player.dismissSelection()
+            torrents.delete(saved)
+        }
+        waitForTorrents("the torrent to be gone") { it.saved.isEmpty() }
+        Log.i("TorrentCastTest", "activity:\n${player.recentActivity()}")
+    }
+
+    @Test fun convertsFromAMagnetLink() = share(1_500_000, "hevc_dts.mkv") { link ->
+        onMain { context.torrents.openText(link) }
+        // The only video there is, so there's nothing to choose.
+        waitFor("the film to be checked") { it.selection?.info != null || it.selection?.error != null }
+        assertNull(player.state.value.selection!!.error)
+        onMain { player.playSelection(fromStart = true) }
+        waitFor("the film to play") { it.now?.phase == Phase.PLAYING }
+        assertNull(tv.problem)
+        assertEquals(Mode.CONVERT, mode())
+        onMain { player.stop() }
+    }
+
+    @Test fun explainsWhatIsWrongWithALink() {
+        onMain { context.torrents.openText("https://example.com/film") }
+        assertTrue("magnet" in context.torrents.state.value.browsing!!.problem!!)
+        onMain { context.torrents.dismiss() }
+        assertNull(context.torrents.state.value.browsing)
+    }
 
     @Test fun castsMkvThenPausesSeeksAndStops() {
         play("h264_ac3.mkv")

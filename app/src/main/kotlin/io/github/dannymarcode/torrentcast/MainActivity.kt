@@ -96,12 +96,18 @@ class MainActivity : AppCompatActivity() {
             liveFigures = player::liveFigures,
             measureSimilarity = player::measureSimilarity,
             recentActivity = player::recentActivity,
+            openLink = torrents::openText,
+            chooseVideo = torrents::choose,
+            dismissTorrent = torrents::dismiss,
+            openSaved = torrents::openSaved,
+            deleteSaved = torrents::delete,
         )
 
         setContent {
             val state by player.state.collectAsStateWithLifecycle()
+            val torrentsState by torrents.state.collectAsStateWithLifecycle()
             TorrentCastTheme {
-                TorrentCastScreen(state, videos, canReadVideos, actions) {
+                TorrentCastScreen(state, torrentsState, videos, canReadVideos, actions) {
                     AndroidView(factory = { context ->
                         MediaRouteButton(context).also {
                             runCatching { CastButtonFactory.setUpMediaRouteButton(applicationContext, it) }
@@ -136,6 +142,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handle(intent: Intent) {
+        val text = if (intent.action == Intent.ACTION_SEND) intent.getStringExtra(Intent.EXTRA_TEXT) else intent.dataString
+        if (intent.scheme == "magnet" || intent.action == Intent.ACTION_SEND && !intent.hasExtra(Intent.EXTRA_STREAM) && text != null) {
+            return torrents.openText(text.orEmpty())
+        }
         when (intent.action) {
             Intent.ACTION_VIEW -> intent.data
             Intent.ACTION_SEND -> IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
@@ -143,7 +153,11 @@ class MainActivity : AppCompatActivity() {
         }?.let(::openVideo)
     }
 
-    private fun openVideo(uri: Uri) = player.select(Library.describe(this, uri))
+    private fun openVideo(uri: Uri) {
+        val file = Library.describe(this, uri)
+        val isTorrent = file.fileName.endsWith(".torrent", true) || contentResolver.getType(uri) == "application/x-bittorrent"
+        if (isTorrent) torrents.openFile(uri) else player.select(file)
+    }
 
     /** Changes tend to come in bursts, so [waitMs] lets them settle into one refresh. */
     private fun refreshLibrary(waitMs: Long = 0) {

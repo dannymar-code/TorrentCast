@@ -15,6 +15,13 @@ adb shell content call --method scan_volume --uri content://media --arg external
 wait_for 'Harbour.Lights.2024.1080p' && wait_for 'Night Train S01E02' || exit 1
 show_screen
 
+echo "--- a magnet link from another app"
+adb shell "am start -a android.intent.action.VIEW -d 'magnet:?xt=urn:btih:tooshort' $APP" > /dev/null
+wait_for "isn.t a magnet link" || exit 1
+show_screen
+adb shell input keyevent BACK
+wait_for 'text="Paste"' || exit 1
+
 echo "--- opening a video"
 tap 'Night Train S01E02'
 wait_for 'Choose a TV and play' || exit 1
