@@ -40,6 +40,10 @@ class SwarmTest {
     private val log = ActivityLog()
     private val engines = mutableListOf<TorrentEngine>()
 
+    init {
+        if (System.getenv("STRESS_GC") != null) kotlin.concurrent.thread(isDaemon = true) { while (true) { System.gc(); System.runFinalization(); Thread.sleep(30) } }
+    }
+
     @Before fun nativePresent() = assumeTrue(
         "needs the torrent client's native part",
         System.getProperty("java.library.path").split(':').any { File(it, "libtorrent4j.so").exists() },
