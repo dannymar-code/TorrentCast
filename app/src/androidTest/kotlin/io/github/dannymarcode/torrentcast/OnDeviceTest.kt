@@ -26,6 +26,7 @@ import io.github.dannymarcode.torrentcast.core.StreamSettings
 import io.github.dannymarcode.torrentcast.core.SubtitleTrack
 import io.github.dannymarcode.torrentcast.core.Tools
 import io.github.dannymarcode.torrentcast.core.VideoTrack
+import io.github.dannymarcode.torrentcast.torrent.TorrentFile
 import io.github.dannymarcode.torrentcast.ui.PlayerPage
 import io.github.dannymarcode.torrentcast.ui.TorrentCastActions
 import io.github.dannymarcode.torrentcast.ui.TorrentCastTheme
@@ -94,6 +95,20 @@ class OnDeviceTest {
         compose.waitForIdle()
         val picture = compose.onRoot().captureToImage().asAndroidBitmap()
         File(context.getExternalFilesDir(null), "$name.png").outputStream().use { picture.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
+    @Test fun understandsWhatOlderVersionsRemembered() {
+        val store = context.getSharedPreferences("history test", android.content.Context.MODE_PRIVATE)
+        val history = History(store)
+        val videos = (1..3).map { TorrentFile(it, "Show/Show.S01E0$it.mkv", 500_000_000) }
+        store.edit().putString("a", "false/605000/Show.S01E02").commit()
+        assertEquals(Watched("Show.S01E02", 605_000, false), history.summary("a"))
+        assertEquals(mapOf(2 to Seen(605_000, false)), history.seen("a", videos))
+        assertEquals(2, history.next("a", videos)!!.index)
+        history.played("a", videos, 2, "Episode 2", 1_700_000, finished = true)
+        assertEquals(Watched("Episode 2", 1_700_000, true, "Episode 3", several = true), history.summary("a"))
+        history.forget("a")
+        assertEquals(null, history.summary("a"))
     }
 
     @Test fun showsPlayer() {

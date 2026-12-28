@@ -624,7 +624,7 @@ class Player(private val context: Context, private val log: ActivityLog, private
 
     private fun savePosition() {
         val now = state.value.now ?: return
-        torrents.noteWatched(now.video, now.positionMs)
+        torrents.noteWatched(now.video, now.positionMs, now.durationMs)
         positions.edit().apply {
             if (now.positionMs > 30_000) putLong(key(now.video), now.positionMs) else remove(key(now.video))
         }.apply()
@@ -701,7 +701,7 @@ class Player(private val context: Context, private val log: ActivityLog, private
                     stoppedEarly(current, "it says it finished at ${now.positionMs / 1000} s")
                 } else {
                     positions.edit().remove(key(now.video)).apply()
-                    torrents.noteWatched(now.video, 0, finished = true)
+                    torrents.noteWatched(now.video, 0, now.durationMs, finished = true)
                     clearPlayback()
                 }
             }

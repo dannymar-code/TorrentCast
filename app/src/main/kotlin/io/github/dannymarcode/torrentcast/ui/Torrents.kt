@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -33,13 +34,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.dannymarcode.torrentcast.Browsing
 import io.github.dannymarcode.torrentcast.Download
+import io.github.dannymarcode.torrentcast.NowPlaying
+import io.github.dannymarcode.torrentcast.Phase
 import io.github.dannymarcode.torrentcast.R
+import io.github.dannymarcode.torrentcast.Seen
 import io.github.dannymarcode.torrentcast.Watched
 import io.github.dannymarcode.torrentcast.torrent.SavedTorrent
 import io.github.dannymarcode.torrentcast.torrent.TorrentFile
@@ -72,7 +77,9 @@ fun LinkBox(onOpen: (String) -> Unit) {
 }
 
 @Composable
-fun SavedTorrentRow(torrent: SavedTorrent, watched: Watched?, download: Download?, onOpen: () -> Unit, onRemove: () -> Unit) {
+fun SavedTorrentRow(
+    torrent: SavedTorrent, watched: Watched?, download: Download?, playing: NowPlaying?, actions: TorrentCastActions, onOpen: () -> Unit,
+) {
     var asking by remember { mutableStateOf(false) }
     Row(
         Modifier.fillMaxWidth().clickable(onClick = onOpen).heightIn(min = 56.dp).padding(start = 16.dp, end = 4.dp),
@@ -86,33 +93,40 @@ fun SavedTorrentRow(torrent: SavedTorrent, watched: Watched?, download: Download
                 color = if (download != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        IconButton({ asking = true }) {
-            Icon(painterResource(R.drawable.ic_delete), "Remove ${torrent.name}", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (playing != null) {
+            if (playing.phase == Phase.PLAYING || playing.phase == Phase.PAUSED) PlayPause(playing.phase, actions.togglePause)
+            IconButton(actions.stop) { Icon(painterResource(R.drawable.ic_stop), "Stop ${torrent.name}") }
+        } else {
+            IconButton({ asking = true }) {
+                Icon(painterResource(R.drawable.ic_delete), "Remove ${torrent.name}", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
     }
     if (asking) AlertDialog(
         onDismissRequest = { asking = false },
         title = { Text("Remove from the list?") },
         text = { Text("You'll need the link to open “${torrent.name}” again.") },
-        confirmButton = { TextButton({ asking = false; onRemove() }) { Text("Remove") } },
+        confirmButton = { TextButton({ asking = false; actions.deleteSaved(torrent) }) { Text("Remove") } },
         dismissButton = { TextButton({ asking = false }) { Text("Keep") } },
     )
 }
 
-/** Where someone got up to. Names the video only if the torrent's own name doesn't say it. */
+/** Where someone got up to, naming the video only when there are others. */
 fun describe(watched: Watched?, torrent: String): String {
     if (watched == null) return "Not played yet"
-    val progress = when {
-        watched.finished -> "Finished"
-        watched.positionMs > 30_000 -> "Stopped at ${formatTime(watched.positionMs)}"
-        else -> "Stopped near the start"
+    // Until it has been opened again, entries from older versions don't say whether there are others.
+    val named = watched.several || watched.title != torrent.substringBeforeLast('.') && watched.title != torrent
+    return when {
+        watched.finished && watched.next != null -> "Next: ${watched.next}"
+        watched.finished -> if (watched.several) "All watched" else "Finished"
+        else -> (if (watched.positionMs > 30_000) "Stopped at ${formatTime(watched.positionMs)}" else "Just started") +
+            if (named) " · ${watched.title}" else ""
     }
-    return if (watched.title == torrent.substringBeforeLast('.') || watched.title == torrent) progress else "$progress · ${watched.title}"
 }
 
 /** What a torrent that was just opened contains, or how finding that out is going. */
 @Composable
-fun BrowsingDetails(browsing: Browsing, onChoose: (TorrentFile) -> Unit) {
+fun BrowsingDetails(browsing: Browsing, onChoose: (TorrentFile) -> Unit, onMark: (TorrentFile, Boolean) -> Unit, onCancel: () -> Unit) {
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Text(
@@ -135,18 +149,57 @@ fun BrowsingDetails(browsing: Browsing, onChoose: (TorrentFile) -> Unit) {
                     "This is taking a while. It may be that nobody is sharing it right now. You can keep waiting or try another link.",
                     Modifier.padding(horizontal = 24.dp), color = quiet,
                 )
+                TextButton(onCancel, Modifier.padding(horizontal = 12.dp)) { Text("Cancel") }
             }
-            else -> LazyColumn {
-                items(videos, key = { it.index }) { file ->
-                    Column(
-                        Modifier.fillMaxWidth().clickable { onChoose(file) }.heightIn(min = 56.dp).padding(24.dp, 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                        Text(file.name.substringBeforeLast('.'), maxLines = 3, overflow = TextOverflow.Ellipsis)
-                        Text(formatSize(file.size), style = MaterialTheme.typography.bodyMedium, color = quiet)
+            else -> {
+                // Opens at the one to watch next, with the one before it in view.
+                val list = rememberLazyListState(maxOf(0, videos.indexOfFirst { it.index == browsing.next } - 1))
+                LazyColumn(state = list) {
+                    items(videos, key = { it.index }) { file ->
+                        Episode(
+                            file, browsing.labels[file.index], browsing.seen[file.index], isNext = file.index == browsing.next,
+                            onChoose = { onChoose(file) }, onMark = { onMark(file, it) },
+                        )
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun Episode(
+    file: TorrentFile, label: String?, seen: Seen?, isNext: Boolean, onChoose: () -> Unit, onMark: (Boolean) -> Unit,
+) {
+    val quiet = MaterialTheme.colorScheme.onSurfaceVariant
+    val watched = seen?.finished == true
+    val name = file.name.substringBeforeLast('.')
+    Row(
+        Modifier.fillMaxWidth().clickable(onClick = onChoose).heightIn(min = 56.dp).padding(start = 24.dp, end = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).padding(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(
+                label ?: name, maxLines = 3, overflow = TextOverflow.Ellipsis, color = if (watched && !isNext) quiet else MaterialTheme.colorScheme.onSurface,
+                fontWeight = if (isNext) FontWeight.SemiBold else null,
+            )
+            if (label != null) Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = quiet)
+            val started = seen != null && !watched && seen.positionMs > 30_000
+            val facts = listOfNotNull(
+                "Up next".takeIf { isNext && !started }, "Watched".takeIf { watched },
+                if (started) "Stopped at ${formatTime(seen!!.positionMs)}" else null, formatSize(file.size),
+            )
+            Text(
+                facts.joinToString(" · "), style = MaterialTheme.typography.bodyMedium,
+                color = if (isNext) MaterialTheme.colorScheme.primary else quiet,
+            )
+        }
+        IconButton({ onMark(!watched) }) {
+            Icon(
+                painterResource(if (watched) R.drawable.ic_watched else R.drawable.ic_unwatched),
+                "Mark ${label ?: name} as ${if (watched) "not watched" else "watched"}",
+                tint = if (watched) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+            )
         }
     }
 }

@@ -128,6 +128,9 @@ class TorrentCastActions(
     val dismissTorrent: () -> Unit = {},
     val openSaved: (SavedTorrent) -> Unit = {},
     val deleteSaved: (SavedTorrent) -> Unit = {},
+    val markWatched: (TorrentFile, Boolean) -> Unit = { _, _ -> },
+    val tuck: () -> Unit = {},
+    val untuck: () -> Unit = {},
 )
 
 @Composable
@@ -158,27 +161,33 @@ fun TorrentCastScreen(
                 },
             )
         },
-        bottomBar = { if (now != null) MiniPlayer(now, state.device, actions) { playerOpen = true } },
+        bottomBar = {
+            Column {
+                if (torrents.tucked) OpeningBar(torrents, state.selection, actions, atBottom = now == null)
+                if (now != null) MiniPlayer(now, state.device, actions) { playerOpen = true }
+            }
+        },
     ) { padding ->
         Column(Modifier.padding(padding).fillMaxSize()) {
             state.castProblem?.let {
                 Text(it, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
             }
-            Home(torrents, videos, canReadVideos, actions)
+            Home(torrents, now, videos, canReadVideos, actions) { playerOpen = true }
         }
     }
 
-    torrents.browsing?.let { browsing ->
+    torrents.browsing?.takeIf { !torrents.tucked }?.let { browsing ->
         ModalBottomSheet(
-            onDismissRequest = actions.dismissTorrent,
+            onDismissRequest = if (browsing.problem == null) actions.tuck else actions.dismissTorrent,
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-        ) { BrowsingDetails(browsing, actions.chooseVideo) }
+        ) { BrowsingDetails(browsing, actions.chooseVideo, actions.markWatched, actions.dismissTorrent) }
     }
 
-    state.selection?.let { selection ->
+    state.selection?.takeIf { it.video.torrentId == null || !torrents.tucked }?.let { selection ->
         ModalBottomSheet(
-            onDismissRequest = actions.dismissSelection,
+            // Getting this far with a torrent can take a while, so a stray tap mustn't throw it away.
+            onDismissRequest = if (selection.video.torrentId != null && selection.error == null) actions.tuck else actions.dismissSelection,
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         ) { SelectionDetails(selection, state, torrents.download?.takeIf { it.torrent == selection.video.torrentId }, actions) }
@@ -211,7 +220,9 @@ private fun EmptyList(message: String, vararg buttons: Pair<String, () -> Unit>)
 
 /** Torrents on one page and the phone's own videos on the other. Tapping a tab or swiping changes between them. */
 @Composable
-private fun Home(torrents: TorrentsState, videos: List<Video>?, canReadVideos: Boolean, actions: TorrentCastActions) {
+private fun Home(
+    torrents: TorrentsState, now: NowPlaying?, videos: List<Video>?, canReadVideos: Boolean, actions: TorrentCastActions, openPlayer: () -> Unit,
+) {
     val pages = rememberPagerState { 2 }
     val scope = rememberCoroutineScope()
     PrimaryTabRow(pages.currentPage, containerColor = MaterialTheme.colorScheme.background) {
@@ -220,18 +231,21 @@ private fun Home(torrents: TorrentsState, videos: List<Video>?, canReadVideos: B
         }
     }
     HorizontalPager(pages, Modifier.fillMaxSize(), verticalAlignment = Alignment.Top) { page ->
-        if (page == 0) TorrentsPage(torrents, actions) else PhonePage(videos, canReadVideos, actions)
+        if (page == 0) TorrentsPage(torrents, now, actions, openPlayer) else PhonePage(videos, canReadVideos, actions)
     }
 }
 
 @Composable
-private fun TorrentsPage(torrents: TorrentsState, actions: TorrentCastActions) {
+private fun TorrentsPage(torrents: TorrentsState, now: NowPlaying?, actions: TorrentCastActions, openPlayer: () -> Unit) {
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = 12.dp, bottom = 16.dp)) {
         item { LinkBox(actions.openLink) }
         items(torrents.saved, key = { it.id }) { torrent ->
+            val watched = torrents.watched[torrent.id]
+            val playing = now?.takeIf { it.video.torrentId == torrent.id }
             SavedTorrentRow(
-                torrent, torrents.watched[torrent.id], torrents.download?.takeIf { it.torrent == torrent.id },
-                onOpen = { actions.openSaved(torrent) }, onRemove = { actions.deleteSaved(torrent) },
+                torrent, watched, torrents.download?.takeIf { it.torrent == torrent.id }, playing, actions,
+                // While a series plays, this is the way to its other episodes.
+                onOpen = { if (playing != null && watched?.several != true) openPlayer() else actions.openSaved(torrent) },
             )
         }
         if (torrents.saved.isEmpty()) item {
@@ -329,6 +343,7 @@ fun SelectionDetails(selection: Selection, state: PlayerState, download: Downloa
                     Text(if (selection.video.torrentId == null) "Checking the file" else "Downloading the beginning")
                 }
                 DownloadLine(download)
+                if (selection.video.torrentId != null) TextButton(actions.dismissSelection, contentPadding = PaddingValues(0.dp)) { Text("Cancel") }
             }
             else -> {
                 val facts = listOfNotNull(
@@ -428,7 +443,7 @@ private fun MiniPlayer(now: NowPlaying, device: String?, actions: TorrentCastAct
                     )
                 }
                 if (now.phase == Phase.PLAYING || now.phase == Phase.PAUSED) PlayPause(now.phase, actions.togglePause)
-                IconButton(actions.stop) { Icon(painterResource(R.drawable.ic_close), "Stop") }
+                IconButton(actions.stop) { Icon(painterResource(R.drawable.ic_stop), "Stop") }
             }
         }
     }
@@ -441,8 +456,43 @@ private fun status(now: NowPlaying, device: String?): String = if (now.message.i
     Phase.PAUSED -> "Paused on ${device ?: "TV"}"
 }
 
+/** What is being opened while it is out of the way. Tapping brings it back. */
 @Composable
-private fun PlayPause(phase: Phase, onClick: () -> Unit) = IconButton(onClick) {
+private fun OpeningBar(torrents: TorrentsState, selection: Selection?, actions: TorrentCastActions, atBottom: Boolean) {
+    val browsing = torrents.browsing
+    val chosen = selection?.takeIf { it.video.torrentId != null }
+    if (browsing == null && chosen == null) return
+    val title = browsing?.title ?: chosen!!.video.title
+    val doing = when {
+        browsing != null -> browsing.problem ?: if (browsing.videos != null) "Tap to choose a video" else "Getting the list of files"
+        chosen!!.error != null -> chosen.error
+        chosen.info != null -> "Ready to play"
+        else -> "Downloading the beginning"
+    }
+    Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+        Row(
+            Modifier.clickable(onClickLabel = "Show", onClick = actions.untuck).then(if (atBottom) Modifier.navigationBarsPadding() else Modifier)
+                .padding(16.dp, 8.dp, 4.dp, 8.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            val busy = if (browsing != null) browsing.videos == null && browsing.problem == null else chosen!!.info == null && chosen.error == null
+            if (busy) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+            Column(Modifier.weight(1f)) {
+                Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    doing, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            IconButton(if (browsing != null) actions.dismissTorrent else actions.dismissSelection) {
+                Icon(painterResource(R.drawable.ic_close), "Cancel")
+            }
+        }
+    }
+}
+
+@Composable
+internal fun PlayPause(phase: Phase, onClick: () -> Unit) = IconButton(onClick) {
     val paused = phase == Phase.PAUSED
     Icon(painterResource(if (paused) R.drawable.ic_play else R.drawable.ic_pause), if (paused) "Play" else "Pause")
 }

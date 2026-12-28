@@ -10,7 +10,9 @@ It is built on [Relay](https://github.com/dannymar-code/Relay), so it can also c
 
 1. Copy a magnet link and tap **Paste**, tap the link in your browser, or open a `.torrent` file.
 2. Pick a video if there are several.
-3. Choose your TV. It starts once there is a short head start.
+3. Choose your TV. It starts once there is a short head start. Tapping outside while it loads moves it to a bar at the bottom, where it carries on.
+
+Pause and Stop are in the bar at the bottom, on the torrent in the list and in the notification. For a series, the list of episodes shows what you've watched and what's next, and you can tick episodes yourself.
 
 Torrents and the videos on your phone each have their own page. Torrents you've played stay listed, with where you got up to, so you can open them again without the link.
 
