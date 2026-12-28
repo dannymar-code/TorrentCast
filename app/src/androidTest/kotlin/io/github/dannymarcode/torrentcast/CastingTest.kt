@@ -147,6 +147,14 @@ class CastingTest {
 
     @After fun closeApp() {
         onMain { player.disconnected() }
+        // Leave nothing downloaded for the next test to trip over.
+        onMain { context.torrents.dismiss() }
+        waitForTorrents("everything to be closed") { it.download == null && it.browsing == null }
+        val end = System.currentTimeMillis() + 20_000
+        while (File(context.filesDir, "torrents").listFiles().orEmpty().any { it.isDirectory } && System.currentTimeMillis() < end) {
+            onMain { context.torrents.state.value.saved.forEach(context.torrents::delete) }
+            Thread.sleep(500)
+        }
         activity.close()
     }
 
@@ -263,6 +271,15 @@ class CastingTest {
         }
     }
 
+    private fun waitUntilCleared(id: String) {
+        val data = File(context.filesDir, "torrents/$id/data")
+        val end = System.currentTimeMillis() + 20_000
+        while (data.exists()) {
+            check(System.currentTimeMillis() < end) { "Still there: ${data.walk().toList()}" }
+            Thread.sleep(100)
+        }
+    }
+
     private fun screenshot(name: String) {
         Thread.sleep(1000)
         instrumentation.uiAutomation.takeScreenshot()?.let { picture ->
@@ -302,10 +319,11 @@ class CastingTest {
         onMain { player.stop() }
         val saved = waitForTorrents("the torrent to be listed") { it.saved.isNotEmpty() }.saved.single()
         assertEquals("Harbour Nights", saved.name)
-        assertTrue("${saved.bytes}", saved.bytes > 500_000)
+        waitUntilCleared(saved.id)
+        assertEquals("h264_ac3", torrents.state.value.watched[saved.id]!!.title)
         screenshot("torrent-saved")
 
-        // Playing it again needs nobody else.
+        // Playing it again doesn't need the link.
         onMain { torrents.openSaved(saved) }
         waitForTorrents("the list again") { it.browsing?.videos != null }
         onMain { torrents.choose(found.videos!!.first()) }
@@ -319,7 +337,8 @@ class CastingTest {
         Log.i("TorrentCastTest", "activity:\n${player.recentActivity()}")
     }
 
-    @Test fun convertsFromAMagnetLink() = share(1_500_000, "hevc_dts.mkv") { link ->
+    /** Half an hour long and shared slowly, so most of it is still missing the whole time. */
+    @Test fun playsAndJumpsWithMostOfTheFilmStillToCome() = share(1_000_000, "long_hevc.mkv") { link ->
         onMain { context.torrents.openText(link) }
         // The only video there is, so there's nothing to choose.
         waitFor("the film to be checked") { it.selection?.info != null || it.selection?.error != null }
@@ -328,6 +347,28 @@ class CastingTest {
         waitFor("the film to play") { it.now?.phase == Phase.PLAYING }
         assertNull(tv.problem)
         assertEquals(Mode.CONVERT, mode())
+        val file = player.state.value.now!!.video
+        val stream = context.torrents.source(file.uri)
+        val atStart = stream.progress
+        val begun = System.currentTimeMillis()
+        onMain { player.seekTo(1_500_000) }
+        waitFor("a jump into what isn't here yet") { tv.seeks == 1 && it.now?.phase == Phase.PLAYING }
+        assertNull(tv.problem)
+        Log.i("TorrentCastTest", "playing at %.0f%% of ${file.size / 1_000_000} MB, jumped in ${System.currentTimeMillis() - begun} ms, now %.0f%%".format(atStart * 100, stream.progress * 100))
+        assertTrue("$atStart was already here", atStart < 0.5)
+        assertTrue("${stream.progress} was here after the jump", stream.progress < 0.9)
+
+        // Playing something else stops this one and forgets its download, but keeps it in the list.
+        val id = file.torrentId!!
+        play("plain.mp4")
+        waitUntilCleared(id)
+        assertEquals(listOf(id), context.torrents.state.value.saved.map { it.id })
+        assertEquals(1_500_000L, context.torrents.state.value.watched[id]!!.positionMs)
+        onMain { context.torrents.openSaved(context.torrents.state.value.saved.single()) }
+        waitFor("the film to be checked again") { it.selection?.info != null || it.selection?.error != null }
+        assertNull(player.state.value.selection!!.error)
+        assertEquals("offers to carry on from there", 1_500_000L, player.state.value.selection!!.resumeAtMs)
+        onMain { player.dismissSelection() }
         onMain { player.stop() }
     }
 

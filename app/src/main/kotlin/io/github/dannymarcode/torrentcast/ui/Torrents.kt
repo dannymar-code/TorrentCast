@@ -33,7 +33,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -41,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import io.github.dannymarcode.torrentcast.Browsing
 import io.github.dannymarcode.torrentcast.Download
 import io.github.dannymarcode.torrentcast.R
+import io.github.dannymarcode.torrentcast.Watched
 import io.github.dannymarcode.torrentcast.torrent.SavedTorrent
 import io.github.dannymarcode.torrentcast.torrent.TorrentFile
 import java.util.Locale
@@ -72,7 +72,7 @@ fun LinkBox(onOpen: (String) -> Unit) {
 }
 
 @Composable
-fun SavedTorrentRow(torrent: SavedTorrent, onOpen: () -> Unit, onDelete: () -> Unit) {
+fun SavedTorrentRow(torrent: SavedTorrent, watched: Watched?, download: Download?, onOpen: () -> Unit, onRemove: () -> Unit) {
     var asking by remember { mutableStateOf(false) }
     Row(
         Modifier.fillMaxWidth().clickable(onClick = onOpen).heightIn(min = 56.dp).padding(start = 16.dp, end = 4.dp),
@@ -81,28 +81,34 @@ fun SavedTorrentRow(torrent: SavedTorrent, onOpen: () -> Unit, onDelete: () -> U
         Column(Modifier.weight(1f).padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(torrent.name, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyLarge)
             Text(
-                "${formatSize(torrent.bytes)} on this phone",
-                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                if (download != null) describe(download) else describe(watched, torrent.name), maxLines = 2, overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (download != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
         IconButton({ asking = true }) {
-            Icon(painterResource(R.drawable.ic_delete), "Delete ${torrent.name}", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            Icon(painterResource(R.drawable.ic_delete), "Remove ${torrent.name}", tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
     if (asking) AlertDialog(
         onDismissRequest = { asking = false },
-        title = { Text("Delete this download?") },
-        text = { Text("“${torrent.name}” will be removed from TorrentCast, which frees up ${formatSize(torrent.bytes)}.") },
-        confirmButton = { TextButton({ asking = false; onDelete() }) { Text("Delete") } },
+        title = { Text("Remove from the list?") },
+        text = { Text("You'll need the link to open “${torrent.name}” again.") },
+        confirmButton = { TextButton({ asking = false; onRemove() }) { Text("Remove") } },
         dismissButton = { TextButton({ asking = false }) { Text("Keep") } },
     )
 }
 
-@Composable
-fun SectionTitle(text: String) = Text(
-    text, Modifier.padding(16.dp, 16.dp, 16.dp, 4.dp),
-    style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
-)
+/** Where someone got up to. Names the video only if the torrent's own name doesn't say it. */
+fun describe(watched: Watched?, torrent: String): String {
+    if (watched == null) return "Not played yet"
+    val progress = when {
+        watched.finished -> "Finished"
+        watched.positionMs > 30_000 -> "Stopped at ${formatTime(watched.positionMs)}"
+        else -> "Stopped near the start"
+    }
+    return if (watched.title == torrent.substringBeforeLast('.') || watched.title == torrent) progress else "$progress · ${watched.title}"
+}
 
 /** What a torrent that was just opened contains, or how finding that out is going. */
 @Composable

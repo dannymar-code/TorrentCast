@@ -20,7 +20,7 @@ adb shell "am start -a android.intent.action.VIEW -d 'magnet:?xt=urn:btih:toosho
 wait_for "isn.t a magnet link" || exit 1
 show_screen
 adb shell input keyevent BACK
-wait_for 'text="Paste"' || exit 1
+wait_for 'text="Night Train S01E02"' || exit 1
 
 echo "--- opening a video"
 tap 'Night Train S01E02'
@@ -64,6 +64,7 @@ echo "--- crashes"
 grep -E 'AndroidRuntime|RemoteServiceException|ForegroundService|am_crash|Fatal signal|DEBUG   :' "$OUT/logcat.txt" | grep -vE 'VM exiting|Calling main|START com|Using default boot' | tail -45
 echo "--- app messages"
 grep -E 'FATAL|AndroidRuntime: (FATAL|java|Caused|	at io.github)| [EWI] TorrentCast' "$OUT/logcat.txt" | grep -vE 'TorrentCastTest: [0-9]{2}:' | tail -60
+grep -hE 'playing at|magnet link to' "$OUT/logcat.txt" | sed 's/.*TorrentCastTest: //'
 
 echo "--- segments made on the device"
 # Android 11 doesn't let adb copy these off, so there may be none.

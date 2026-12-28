@@ -12,7 +12,7 @@ It is built on [Relay](https://github.com/dannymar-code/Relay), so it can also c
 2. Pick a video if there are several.
 3. Choose your TV. It starts once there is a short head start.
 
-What you've downloaded is listed on the first screen, where it can be played again or deleted.
+Torrents and the videos on your phone each have their own page. Torrents you've played stay listed, with where you got up to, so you can open them again without the link.
 
 Only download things you have the right to.
 
@@ -24,12 +24,13 @@ The converter and the TV read the video through a small web server in the app. I
 
 - It only downloads over Wi-Fi.
 - It downloads and shares only while a video is open or playing.
+- Downloads are temporary. They are deleted as soon as you stop, open something else instead, or next open the app. Coming back later downloads again from where you stopped.
 - If the download can't keep up, it waits for more and carries on from the same place.
 
 ## Known limits
 
 - Text subtitles inside a video can be chosen only once all of it has downloaded. Separate subtitle files in the torrent, or on your phone, work straight away.
-- Closing the video stops its download. To let a slow one get ahead, start it and pause.
+- To let a slow download get ahead, start it and pause. Stopping it throws away what has arrived.
 - HDR videos look washed out, and 4K files are scaled to 1080p, which only fast phones can do in real time.
 
 ## Layout

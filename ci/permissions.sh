@@ -9,6 +9,9 @@ adb uninstall "$APP" > /dev/null 2>&1
 adb install app/build/outputs/apk/debug/app-debug.apk
 adb shell am start -W -n "$APP/.MainActivity" > /dev/null
 
+wait_for 'text="Paste"' || exit 1
+show_screen
+tap 'text="On this phone"'
 wait_for 'text="Allow access"' || exit 1
 tap 'text="Allow access"'
 wait_for "$ALLOW" || exit 1

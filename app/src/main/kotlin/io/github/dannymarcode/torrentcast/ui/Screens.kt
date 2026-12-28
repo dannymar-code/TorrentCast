@@ -30,6 +30,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -46,9 +48,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -60,6 +64,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -94,6 +99,7 @@ import io.github.dannymarcode.torrentcast.torrentId
 import io.github.dannymarcode.torrentcast.torrent.SavedTorrent
 import io.github.dannymarcode.torrentcast.torrent.TorrentFile
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class TorrentCastActions(
@@ -158,7 +164,7 @@ fun TorrentCastScreen(
             state.castProblem?.let {
                 Text(it, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
             }
-            Home(torrents.saved, videos, canReadVideos, actions)
+            Home(torrents, videos, canReadVideos, actions)
         }
     }
 
@@ -203,20 +209,45 @@ private fun EmptyList(message: String, vararg buttons: Pair<String, () -> Unit>)
     }
 }
 
+/** Torrents on one page and the phone's own videos on the other. Tapping a tab or swiping changes between them. */
 @Composable
-private fun Home(saved: List<SavedTorrent>, onPhone: List<Video>?, canReadVideos: Boolean, actions: TorrentCastActions) {
+private fun Home(torrents: TorrentsState, videos: List<Video>?, canReadVideos: Boolean, actions: TorrentCastActions) {
+    val pages = rememberPagerState { 2 }
+    val scope = rememberCoroutineScope()
+    PrimaryTabRow(pages.currentPage, containerColor = MaterialTheme.colorScheme.background) {
+        listOf("Torrents", "On this phone").forEachIndexed { i, title ->
+            Tab(pages.currentPage == i, { scope.launch { pages.animateScrollToPage(i) } }, text = { Text(title) })
+        }
+    }
+    HorizontalPager(pages, Modifier.fillMaxSize(), verticalAlignment = Alignment.Top) { page ->
+        if (page == 0) TorrentsPage(torrents, actions) else PhonePage(videos, canReadVideos, actions)
+    }
+}
+
+@Composable
+private fun TorrentsPage(torrents: TorrentsState, actions: TorrentCastActions) {
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = 12.dp, bottom = 16.dp)) {
+        item { LinkBox(actions.openLink) }
+        items(torrents.saved, key = { it.id }) { torrent ->
+            SavedTorrentRow(
+                torrent, torrents.watched[torrent.id], torrents.download?.takeIf { it.torrent == torrent.id },
+                onOpen = { actions.openSaved(torrent) }, onRemove = { actions.deleteSaved(torrent) },
+            )
+        }
+        if (torrents.saved.isEmpty()) item {
+            EmptyList("Paste a magnet link here, or tap one in your browser. It plays while it downloads.")
+        }
+    }
+}
+
+@Composable
+private fun PhonePage(onPhone: List<Video>?, canReadVideos: Boolean, actions: TorrentCastActions) {
     val videos = onPhone.orEmpty()
     var search by rememberSaveable { mutableStateOf("") }
     val shown = remember(videos, search) {
         videos.filter { search.isBlank() || it.fileName.contains(search.trim(), true) || it.folder.contains(search.trim(), true) }
     }
-    LazyColumn(contentPadding = PaddingValues(bottom = 16.dp)) {
-        item { LinkBox(actions.openLink) }
-        if (saved.isNotEmpty()) {
-            item { SectionTitle("Torrents") }
-            items(saved, key = { it.id }) { SavedTorrentRow(it, { actions.openSaved(it) }) { actions.deleteSaved(it) } }
-        }
-        item { SectionTitle("On this phone") }
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = 12.dp, bottom = 16.dp)) {
         if (!canReadVideos) item {
             EmptyList(
                 "Let TorrentCast see your videos to list them here. You can also open a single file instead.",
