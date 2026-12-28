@@ -284,6 +284,39 @@ class SwarmTest {
         }
     }
 
+    @Test fun `keeps a download that is still wanted, even if the app is ended`() {
+        val original = makeFiles()
+        val (link, _) = share(bytesPerSecond = 20_000_000)
+        var wanted = true
+        fun engine() = TorrentEngine(File(work, "phone"), log, { stayHome(it) }, { wanted }).also { engines += it }
+        val first = engine()
+        val torrent = first.openLink(link)
+        waitFor("the list of files") { torrent.files != null }
+        val stream = torrent.stream(torrent.files!!.single { it.name == "Night Harbour.mkv" })
+        stream.bytes(0, 20_000_000)
+        first.close(torrent.id)
+        val again = first.openSaved(torrent.id)
+        val resumed = again.stream(again.files!!.single { it.name == "Night Harbour.mkv" })
+        assertTrue("${resumed.readyFrom(0)} bytes kept", resumed.readyFrom(0) >= 20_000_000)
+        first.close()
+
+        val second = engine()
+        val later = second.openSaved(torrent.id)
+        val after = later.stream(later.files!!.single { it.name == "Night Harbour.mkv" })
+        assertTrue("${after.readyFrom(0)} bytes kept", after.readyFrom(0) >= 20_000_000)
+        assertArrayEquals(original(original, 10_000_000, 1_000_000), after.bytes(10_000_000, 1_000_000))
+        second.hold(torrent.id, true)
+        Thread.sleep(1500)
+        val held = after.progress
+        Thread.sleep(1500)
+        assertEquals("waits when told to", held, after.progress, 0.02)
+        second.hold(torrent.id, false)
+        waitFor("all of it") { after.isComplete }
+        wanted = false
+        second.close(torrent.id)
+        assertFalse(File(work, "phone/${torrent.id}/data").exists())
+    }
+
     @Test fun `pauses away from Wi-Fi and says when a link is bad`() {
         makeFiles()
         val (link, contents) = share(bytesPerSecond = 3_000_000)

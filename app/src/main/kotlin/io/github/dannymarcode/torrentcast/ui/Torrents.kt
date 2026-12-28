@@ -19,6 +19,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -44,6 +45,8 @@ import io.github.dannymarcode.torrentcast.Download
 import io.github.dannymarcode.torrentcast.NowPlaying
 import io.github.dannymarcode.torrentcast.Phase
 import io.github.dannymarcode.torrentcast.R
+import io.github.dannymarcode.torrentcast.Save
+import io.github.dannymarcode.torrentcast.SaveState
 import io.github.dannymarcode.torrentcast.Seen
 import io.github.dannymarcode.torrentcast.Watched
 import io.github.dannymarcode.torrentcast.torrent.SavedTorrent
@@ -121,6 +124,55 @@ fun describe(watched: Watched?, torrent: String): String {
         watched.finished -> if (watched.several) "All watched" else "Finished"
         else -> (if (watched.positionMs > 30_000) "Stopped at ${formatTime(watched.positionMs)}" else "Just started") +
             if (named) " · ${watched.title}" else ""
+    }
+}
+
+@Composable
+fun SectionTitle(text: String) = Text(
+    text, Modifier.padding(16.dp, 12.dp, 16.dp, 4.dp), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
+)
+
+/** A video being downloaded to keep. */
+@Composable
+fun SaveRow(save: Save, actions: TorrentCastActions) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Text(save.title, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyLarge)
+            if (save.state == SaveState.COPYING) {
+                LinearProgressIndicator(Modifier.fillMaxWidth().padding(end = 12.dp))
+            } else {
+                LinearProgressIndicator({ save.progress.toFloat() }, Modifier.fillMaxWidth().padding(end = 12.dp), drawStopIndicator = {})
+            }
+            Text(
+                describe(save), style = MaterialTheme.typography.bodyMedium,
+                color = if (save.state == SaveState.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (save.isActive) {
+            IconButton({ actions.pauseSave(save) }) { Icon(painterResource(R.drawable.ic_pause), "Pause downloading ${save.title}") }
+        } else {
+            IconButton({ actions.resumeSave(save) }) { Icon(painterResource(R.drawable.ic_play), "Carry on downloading ${save.title}") }
+        }
+        IconButton({ actions.cancelSave(save) }) { Icon(painterResource(R.drawable.ic_close), "Cancel downloading ${save.title}") }
+    }
+}
+
+fun describe(save: Save): String {
+    val percent = "${(save.progress * 100).toInt()}%"
+    return when (save.state) {
+        SaveState.WAITING -> "Waiting its turn"
+        SaveState.COPYING -> "Adding it to your videos"
+        SaveState.PAUSED -> "Paused at $percent"
+        SaveState.FAILED -> save.message ?: "Something went wrong"
+        SaveState.DOWNLOADING -> {
+            val minutes = if (save.rate > 10_000) (save.size * (1 - save.progress) / save.rate / 60).toLong() + 1 else null
+            val left = when {
+                minutes == null -> null
+                minutes < 90 -> "$minutes min left"
+                else -> "${(minutes + 30) / 60} hours left"
+            }
+            save.message?.let { "$percent · $it" } ?: listOfNotNull("$percent of ${formatSize(save.size)}", speed(save.rate), left).joinToString(" · ")
+        }
     }
 }
 

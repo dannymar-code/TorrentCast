@@ -149,6 +149,8 @@ class CastingTest {
         onMain { player.disconnected() }
         // Leave nothing downloaded for the next test to trip over.
         onMain { context.torrents.dismiss() }
+        onMain { context.saves.state.value.forEach(context.saves::cancel) }
+        kept().forEach { context.contentResolver.delete(it.uri, null, null) }
         waitForTorrents("everything to be closed") { it.download == null && it.browsing == null }
         val end = System.currentTimeMillis() + 20_000
         while (File(context.filesDir, "torrents").listFiles().orEmpty().any { it.isDirectory } && System.currentTimeMillis() < end) {
@@ -374,6 +376,82 @@ class CastingTest {
         assertEquals("offers to carry on from there", 1_500_000L, player.state.value.selection!!.resumeAtMs)
         onMain { player.dismissSelection() }
         onMain { player.stop() }
+    }
+
+    /** What this app has put among the phone's videos. */
+    private fun kept() = Library.videos(context).filter { it.folder == "TorrentCast" }
+
+    private fun waitForSaves(what: String, condition: (List<Save>) -> Boolean) {
+        val end = System.currentTimeMillis() + 60_000
+        while (!condition(context.saves.state.value)) {
+            check(context.saves.state.value.none { it.state == SaveState.FAILED }) { "Failed waiting for $what: ${context.saves.state.value}" }
+            check(System.currentTimeMillis() < end) { "Gave up waiting for $what: ${context.saves.state.value}\n${player.recentActivity()}" }
+            Thread.sleep(100)
+        }
+    }
+
+    @Test fun downloadsAVideoToKeep() = share(1_500_000, "h264_ac3.mkv=Show.S01E01.mkv", "plain.mp4=Show.S01E02.mp4") { link ->
+        val torrents = context.torrents
+        val saves = context.saves
+        onMain { torrents.openText(link) }
+        val found = waitForTorrents("the list of videos") { it.browsing?.videos != null }.browsing!!
+        onMain { torrents.choose(found.videos!![0]) }
+        val video = player.state.value.selection!!.video
+        Thread.sleep(500)
+        screenshot("series-choice")
+        onMain {
+            saves.add(video)
+            player.dismissSelection()
+        }
+        waitForSaves("some of it") { list -> list.single().progress > 0.15 }
+        screenshot("series-saving")
+
+        // Stopping and carrying on keeps what has arrived.
+        onMain { saves.pause(saves.state.value.single()) }
+        val id = video.torrentId!!
+        Thread.sleep(3000)
+        assertNull("closed while paused", torrents.figures(video.uri).takeIf { it.peers > 0 })
+        assertTrue("still there", File(context.filesDir, "torrents/$id/data").walk().any { it.isFile })
+        val before = saves.state.value.single().progress
+        onMain { saves.resume(saves.state.value.single()) }
+        waitForSaves("it to start again") { it.isEmpty() || it.single().state == SaveState.DOWNLOADING && it.single().peers > 0 }
+        assertTrue("went on from $before", (saves.state.value.singleOrNull()?.progress ?: 1.0) >= before - 0.05)
+
+        waitForSaves("all of it") { it.isEmpty() }
+        waitUntilCleared(id)
+        val file = kept().single()
+        assertEquals("Show.S01E01.mkv", file.fileName)
+        val original = instrumentation.context.assets.open("h264_ac3.mkv").use { it.readBytes() }
+        assertTrue("the same file", original.contentEquals(context.contentResolver.openInputStream(file.uri)!!.use { it.readBytes() }))
+
+        onMain { player.select(file) }
+        waitFor("the kept file to be checked") { it.selection?.info != null || it.selection?.error != null }
+        onMain { player.playSelection(fromStart = true) }
+        waitFor("the kept file to play") { it.now?.phase == Phase.PLAYING }
+        assertNull(tv.problem)
+        onMain { player.stop() }
+    }
+
+    @Test fun downloadsWaitForWhatIsBeingWatched() = share(1_500_000, "long_hevc.mkv=Show.S01E01.mkv", "plain.mp4=Show.S01E02.mp4") { link ->
+        val torrents = context.torrents
+        onMain { torrents.openText(link) }
+        val videos = waitForTorrents("the list of videos") { it.browsing?.videos != null }.browsing!!.videos!!
+        onMain { torrents.choose(videos[0]) }
+        waitFor("the film to be checked") { it.selection?.info != null || it.selection?.error != null }
+        val first = player.state.value.selection!!.video
+        onMain { player.playSelection(fromStart = true) }
+        waitFor("the film to play") { it.now?.phase == Phase.PLAYING }
+        val second = first.copy(uri = Uri.parse("torrent://${first.torrentId}/${videos[1].index}"), fileName = videos[1].name, size = videos[1].size)
+        onMain { context.saves.add(second) }
+        waitForSaves("it to give way") { it.single().message?.contains("watching") == true }
+        val stream = torrents.source(first.uri, first = false)
+        val before = stream.progress
+        Thread.sleep(6000)
+        assertTrue("what is being watched went on arriving", stream.progress > before)
+        assertTrue("the other waited", context.saves.state.value.single().progress < 0.7)
+        onMain { player.stop() }
+        waitForSaves("its turn") { it.isEmpty() }
+        assertEquals(listOf("Show.S01E02.mp4"), kept().map { it.fileName })
     }
 
     private fun onScreen(command: String) {

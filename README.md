@@ -12,6 +12,8 @@ It is built on [Relay](https://github.com/dannymar-code/Relay), so it can also c
 2. Pick a video if there are several.
 3. Choose your TV. It starts once there is a short head start. Tapping outside while it loads moves it to a bar at the bottom, where it carries on.
 
+**Download to this phone** keeps a video instead. It goes to `Movies/TorrentCast`, shows up under *On this phone*, and can be cast from there whenever you like. Downloads run one after another, carry on in the background, and give way to whatever you're watching. (Android 10 or later.)
+
 Pause and Stop are in the bar at the bottom, on the torrent in the list and in the notification. For a series, the list of episodes shows what you've watched and what's next, and you can tick episodes yourself.
 
 Torrents and the videos on your phone each have their own page. Torrents you've played stay listed, with where you got up to, so you can open them again without the link.
@@ -26,7 +28,7 @@ The converter and the TV read the video through a small web server in the app. I
 
 - It only downloads over Wi-Fi.
 - It downloads and shares only while a video is open or playing.
-- Downloads are temporary. They are deleted as soon as you stop, open something else instead, or next open the app. Coming back later downloads again from where you stopped.
+- What you only watch is temporary. It is deleted as soon as you stop, open something else instead, or next open the app. Coming back later downloads again from where you stopped.
 - If the download can't keep up, it waits for more and carries on from the same place.
 
 ## Known limits

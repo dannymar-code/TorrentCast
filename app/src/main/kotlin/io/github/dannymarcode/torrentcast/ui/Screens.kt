@@ -86,6 +86,8 @@ import io.github.dannymarcode.torrentcast.NowPlaying
 import io.github.dannymarcode.torrentcast.Phase
 import io.github.dannymarcode.torrentcast.PlayerState
 import io.github.dannymarcode.torrentcast.R
+import io.github.dannymarcode.torrentcast.Save
+import io.github.dannymarcode.torrentcast.Saves
 import io.github.dannymarcode.torrentcast.Selection
 import io.github.dannymarcode.torrentcast.Subtitles
 import io.github.dannymarcode.torrentcast.TorrentsState
@@ -131,12 +133,17 @@ class TorrentCastActions(
     val markWatched: (TorrentFile, Boolean) -> Unit = { _, _ -> },
     val tuck: () -> Unit = {},
     val untuck: () -> Unit = {},
+    val keep: (Video) -> Unit = {},
+    val pauseSave: (Save) -> Unit = {},
+    val resumeSave: (Save) -> Unit = {},
+    val cancelSave: (Save) -> Unit = {},
 )
 
 @Composable
 fun TorrentCastScreen(
     state: PlayerState,
     torrents: TorrentsState,
+    saves: List<Save>,
     videos: List<Video>?,
     canReadVideos: Boolean,
     actions: TorrentCastActions,
@@ -172,7 +179,7 @@ fun TorrentCastScreen(
             state.castProblem?.let {
                 Text(it, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
             }
-            Home(torrents, now, videos, canReadVideos, actions) { playerOpen = true }
+            Home(torrents, saves, now, videos, canReadVideos, actions) { playerOpen = true }
         }
     }
 
@@ -190,7 +197,10 @@ fun TorrentCastScreen(
             onDismissRequest = if (selection.video.torrentId != null && selection.error == null) actions.tuck else actions.dismissSelection,
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-        ) { SelectionDetails(selection, state, torrents.download?.takeIf { it.torrent == selection.video.torrentId }, actions) }
+        ) {
+            val saving = saves.any { it.uri == selection.video.uri }
+            SelectionDetails(selection, state, torrents.download?.takeIf { it.torrent == selection.video.torrentId }, actions, saving)
+        }
     }
 
     AnimatedVisibility(playerOpen && now != null, enter = slideInVertically { it }, exit = slideOutVertically { it }) {
@@ -199,7 +209,8 @@ fun TorrentCastScreen(
         var shown by remember { mutableStateOf(now) }
         if (now != null) shown = now
         shown?.let { playing ->
-            PlayerPage(playing, state, torrents.download?.takeIf { it.torrent == playing.video.torrentId }, actions) { playerOpen = false }
+            val saving = saves.any { it.uri == playing.video.uri }
+            PlayerPage(playing, state, torrents.download?.takeIf { it.torrent == playing.video.torrentId }, actions, saving) { playerOpen = false }
         }
     }
 }
@@ -221,7 +232,8 @@ private fun EmptyList(message: String, vararg buttons: Pair<String, () -> Unit>)
 /** Torrents on one page and the phone's own videos on the other. Tapping a tab or swiping changes between them. */
 @Composable
 private fun Home(
-    torrents: TorrentsState, now: NowPlaying?, videos: List<Video>?, canReadVideos: Boolean, actions: TorrentCastActions, openPlayer: () -> Unit,
+    torrents: TorrentsState, saves: List<Save>, now: NowPlaying?, videos: List<Video>?, canReadVideos: Boolean, actions: TorrentCastActions,
+    openPlayer: () -> Unit,
 ) {
     val pages = rememberPagerState { 2 }
     val scope = rememberCoroutineScope()
@@ -231,14 +243,19 @@ private fun Home(
         }
     }
     HorizontalPager(pages, Modifier.fillMaxSize(), verticalAlignment = Alignment.Top) { page ->
-        if (page == 0) TorrentsPage(torrents, now, actions, openPlayer) else PhonePage(videos, canReadVideos, actions)
+        if (page == 0) TorrentsPage(torrents, saves, now, actions, openPlayer) else PhonePage(videos, canReadVideos, actions)
     }
 }
 
 @Composable
-private fun TorrentsPage(torrents: TorrentsState, now: NowPlaying?, actions: TorrentCastActions, openPlayer: () -> Unit) {
+private fun TorrentsPage(torrents: TorrentsState, saves: List<Save>, now: NowPlaying?, actions: TorrentCastActions, openPlayer: () -> Unit) {
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = 12.dp, bottom = 16.dp)) {
         item { LinkBox(actions.openLink) }
+        if (saves.isNotEmpty()) {
+            item { SectionTitle("Downloading to this phone") }
+            items(saves, key = { it.uri.toString() }) { SaveRow(it, actions) }
+            if (torrents.saved.isNotEmpty()) item { SectionTitle("Torrents") }
+        }
         items(torrents.saved, key = { it.id }) { torrent ->
             val watched = torrents.watched[torrent.id]
             val playing = now?.takeIf { it.video.torrentId == torrent.id }
@@ -271,7 +288,7 @@ private fun PhonePage(onPhone: List<Video>?, canReadVideos: Boolean, actions: To
         if (canReadVideos && onPhone?.isEmpty() == true) item {
             EmptyList("No videos found on this phone. If yours is somewhere unusual, browse to it.", "Browse files" to actions.browse)
         }
-        if (!canReadVideos || videos.isEmpty()) return@LazyColumn
+        if (videos.isEmpty()) return@LazyColumn
         item {
             OutlinedTextField(
                 search, { search = it }, Modifier.fillMaxWidth().padding(16.dp, 4.dp, 16.dp, 8.dp),
@@ -327,7 +344,7 @@ private fun Thumbnail(video: Video, modifier: Modifier) {
 }
 
 @Composable
-fun SelectionDetails(selection: Selection, state: PlayerState, download: Download?, actions: TorrentCastActions) {
+fun SelectionDetails(selection: Selection, state: PlayerState, download: Download?, actions: TorrentCastActions, saving: Boolean = false) {
     val device = state.device
     val info = selection.info
     Column(
@@ -343,7 +360,10 @@ fun SelectionDetails(selection: Selection, state: PlayerState, download: Downloa
                     Text(if (selection.video.torrentId == null) "Checking the file" else "Downloading the beginning")
                 }
                 DownloadLine(download)
-                if (selection.video.torrentId != null) TextButton(actions.dismissSelection, contentPadding = PaddingValues(0.dp)) { Text("Cancel") }
+                if (selection.video.torrentId != null) {
+                    KeepButton(selection.video, saving, actions)
+                    TextButton(actions.dismissSelection, contentPadding = PaddingValues(0.dp)) { Text("Cancel") }
+                }
             }
             else -> {
                 val facts = listOfNotNull(
@@ -367,6 +387,7 @@ fun SelectionDetails(selection: Selection, state: PlayerState, download: Downloa
                     } else {
                         Button({ actions.play(true) }, Modifier.fillMaxWidth().heightIn(min = 52.dp)) { Text(where) }
                     }
+                    KeepButton(selection.video, saving, actions)
                 }
             }
         }
@@ -498,7 +519,9 @@ internal fun PlayPause(phase: Phase, onClick: () -> Unit) = IconButton(onClick) 
 }
 
 @Composable
-fun PlayerPage(now: NowPlaying, state: PlayerState, download: Download?, actions: TorrentCastActions, onClose: () -> Unit) {
+fun PlayerPage(
+    now: NowPlaying, state: PlayerState, download: Download?, actions: TorrentCastActions, saving: Boolean = false, onClose: () -> Unit,
+) {
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Column(
             Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 8.dp),
@@ -562,8 +585,18 @@ fun PlayerPage(now: NowPlaying, state: PlayerState, download: Download?, actions
                     }
                 }
             }
+            KeepButton(now.video, saving, actions)
             Spacer(Modifier.height(8.dp))
         }
+    }
+}
+
+/** For videos in torrents, which otherwise disappear once they've been watched. */
+@Composable
+private fun KeepButton(video: Video, saving: Boolean, actions: TorrentCastActions) {
+    if (video.torrentId == null || !Saves.isPossible) return
+    OutlinedButton({ actions.keep(video) }, Modifier.fillMaxWidth().heightIn(min = 52.dp), enabled = !saving) {
+        Text(if (saving) "Downloading to this phone" else "Download to this phone")
     }
 }
 

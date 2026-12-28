@@ -12,7 +12,9 @@ import java.io.File
 
 class TorrentCastApp : Application() {
     private val log by lazy { ActivityLog(File(filesDir, "report.txt")) }
-    val torrents by lazy { Torrents(this, log) }
+    private val saveList by lazy { SaveList(this) }
+    val torrents by lazy { Torrents(this, log, saveList) }
+    val saves by lazy { Saves(this, saveList, torrents, log) }
     val player by lazy {
         Player(this, log, torrents).also {
             torrents.attach(it)
@@ -22,6 +24,7 @@ class TorrentCastApp : Application() {
 }
 
 val Context.player: Player get() = (applicationContext as TorrentCastApp).player
+val Context.saves: Saves get() = (applicationContext as TorrentCastApp).saves
 val Context.torrents: Torrents get() = (applicationContext as TorrentCastApp).torrents
 
 /** Read by the Cast SDK, through the manifest. */
