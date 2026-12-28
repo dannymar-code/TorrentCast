@@ -1,0 +1,24 @@
+name: Look
+on: push
+permissions: { contents: read }
+env: { NDK: 27.2.12479018 }
+jobs:
+  look:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: 8.11.1 }
+      - run: |
+          sudo apt-get update -qq; sudo apt-get install -y -qq meson ninja-build nasm pkg-config ffmpeg imagemagick
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK" > /dev/null
+          ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK" native/build.sh x86_64 > /tmp/n.log 2>&1 || tail -30 /tmp/n.log
+          ci/samples.sh
+          TORRENTCAST_ABIS=x86_64 gradle --no-daemon -q :app:assembleDebug :app:assembleDebugAndroidTest
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules; sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with: { api-level: 34, target: google_apis, arch: x86_64, profile: pixel_6, disable-animations: true, script: bash ci/look.sh }
