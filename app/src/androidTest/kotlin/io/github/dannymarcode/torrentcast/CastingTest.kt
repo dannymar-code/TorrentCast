@@ -147,6 +147,14 @@ class CastingTest {
 
     @After fun closeApp() {
         onMain { player.disconnected() }
+        // Leave nothing downloaded for the next test to trip over.
+        onMain { context.torrents.dismiss() }
+        waitForTorrents("everything to be closed") { it.download == null && it.browsing == null }
+        val end = System.currentTimeMillis() + 20_000
+        while (File(context.filesDir, "torrents").listFiles().orEmpty().any { it.isDirectory } && System.currentTimeMillis() < end) {
+            onMain { context.torrents.state.value.saved.forEach(context.torrents::delete) }
+            Thread.sleep(500)
+        }
         activity.close()
     }
 
