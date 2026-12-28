@@ -24,15 +24,18 @@ import org.junit.runner.RunWith
 import org.libtorrent4j.SessionManager
 import org.libtorrent4j.SessionParams
 import org.libtorrent4j.SettingsPack
-import org.libtorrent4j.TorrentBuilder
 import org.libtorrent4j.TorrentInfo
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.SequenceInputStream
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.URL
+import java.security.MessageDigest
+import java.util.Collections
 import kotlin.concurrent.thread
 
 /** Drives the app's real player against a pretend Chromecast, from choosing a file to stopping. */
@@ -183,6 +186,45 @@ class CastingTest {
 
     // ---- Torrents ----
 
+    /**
+     * Describes a folder as a torrent, and gives its hash. Done by hand because the torrent library's own way maps files
+     * into memory, which takes over signals that Java needs. The app itself never makes torrents.
+     */
+    private fun describe(folder: File, pieceSize: Int): Pair<ByteArray, String> {
+        val files = folder.walk().filter { it.isFile }.sortedBy { it.path }.toList()
+        val hashes = ByteArrayOutputStream()
+        SequenceInputStream(Collections.enumeration(files.map { it.inputStream() })).buffered(pieceSize).use { all ->
+            while (true) {
+                val piece = ByteArray(pieceSize)
+                var size = 0
+                while (size < pieceSize) {
+                    val count = all.read(piece, size, pieceSize - size)
+                    if (count < 0) break
+                    size += count
+                }
+                if (size == 0) break
+                hashes.write(MessageDigest.getInstance("SHA-1").digest(piece.copyOf(size)))
+                if (size < pieceSize) break
+            }
+        }
+        val info = ByteArrayOutputStream().apply {
+            val text = { it: String -> it.toByteArray().let { bytes -> write("${bytes.size}:".toByteArray()); write(bytes) } }
+            write("d5:filesl".toByteArray())
+            for (file in files) {
+                write("d6:lengthi${file.length()}e4:pathl".toByteArray())
+                file.relativeTo(folder).path.split('/').forEach(text)
+                write("ee".toByteArray())
+            }
+            write("e4:name".toByteArray())
+            text(folder.name)
+            write("12:piece lengthi${pieceSize}e6:pieces${hashes.size()}:".toByteArray())
+            write(hashes.toByteArray())
+            write("e".toByteArray())
+        }.toByteArray()
+        val hash = MessageDigest.getInstance("SHA-1").digest(info).joinToString("") { "%02x".format(it) }
+        return "d4:info".toByteArray() + info + "e".toByteArray() to hash
+    }
+
     /** Shares some of the test videos from inside this app, and gives the magnet link to them. Nothing leaves the phone. */
     private fun share(bytesPerSecond: Int, vararg assets: String, use: (String) -> Unit) {
         val home = File(context.cacheDir, "shared/Harbour Nights").apply { deleteRecursively(); mkdirs() }
@@ -195,7 +237,8 @@ class CastingTest {
         settings.setEnableLsd(false)
         seeder.start(SessionParams(settings).apply { setPosixDiskIO() })
         try {
-            val info = TorrentInfo(TorrentBuilder().path(home).pieceSize(128 * 1024).generate().entry().bencode())
+            val (contents, hash) = describe(home, 128 * 1024)
+            val info = TorrentInfo(contents)
             seeder.download(info, home.parentFile)
             var handle = seeder.find(info.infoHash())
             while (handle == null || !handle.status(true).isSeeding) {
@@ -203,7 +246,7 @@ class CastingTest {
                 handle = seeder.find(info.infoHash())
             }
             handle.uploadLimit = bytesPerSecond
-            use("magnet:?xt=urn:btih:${info.infoHashes().v1.toHex()}&dn=Harbour+Nights&x.pe=127.0.0.1:$port")
+            use("magnet:?xt=urn:btih:$hash&dn=Harbour+Nights&x.pe=127.0.0.1:$port")
         } finally {
             seeder.stop()
         }
