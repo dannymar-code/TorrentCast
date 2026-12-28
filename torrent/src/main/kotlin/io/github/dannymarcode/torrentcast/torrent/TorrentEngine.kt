@@ -21,8 +21,10 @@ import org.libtorrent4j.alerts.SaveResumeDataAlert
 import org.libtorrent4j.alerts.TorrentAlert
 import org.libtorrent4j.alerts.TorrentErrorAlert
 import org.libtorrent4j.swig.add_torrent_params
+import org.libtorrent4j.swig.bitfield
 import org.libtorrent4j.swig.byte_vector
 import org.libtorrent4j.swig.error_code
+import org.libtorrent4j.swig.int_bitfield_map
 import org.libtorrent4j.swig.libtorrent
 import org.libtorrent4j.swig.settings_pack
 import java.io.Closeable
@@ -39,14 +41,15 @@ import kotlin.math.max
 /** How a download is going. [rate] is in bytes a second. */
 data class Figures(val peers: Int, val rate: Long)
 
-/** A torrent with something of it on the phone. */
-data class SavedTorrent(val id: String, val name: String, val bytes: Long)
+/** A torrent that was opened before. What it is gets remembered, but nothing that was downloaded. */
+data class SavedTorrent(val id: String, val name: String)
 
 /**
  * The torrent client. Only what has been opened is active: closing a torrent stops it completely,
  * and the client itself shuts down a minute after the last one.
  *
- * Each torrent gets a folder of its own inside [folder], so deleting one is deleting its folder.
+ * Each torrent gets a folder of its own inside [folder]. What it has downloaded is deleted when it is closed,
+ * leaving just enough to open it again without the link.
  * Everything here can take a while and belongs off the main thread, unless it says otherwise.
  */
 class TorrentEngine(
@@ -54,10 +57,8 @@ class TorrentEngine(
     private val log: ActivityLog = ActivityLog(),
     /** For tests, which keep to this machine. */
     private val adjustSettings: (SettingsPack) -> Unit = {},
-    /** Files are given their full length at the start, so how much of one is really there needs asking the system. */
-    private val spaceUsed: (File) -> Long = File::length,
 ) : Closeable {
-    private val session = SessionManager()
+    private val session = SessionManager(true)
     private val open = ConcurrentHashMap<String, Torrent>()
     private val timer = Executors.newSingleThreadScheduledExecutor { Thread(it, "torrents").apply { isDaemon = true } }
     private var shutdown: ScheduledFuture<*>? = null
@@ -68,6 +69,16 @@ class TorrentEngine(
         folder.mkdirs()
         // Left over from being closed at a bad moment.
         folder.listFiles().orEmpty().filter { it.isDirectory && !File(it, PROGRESS).exists() }.forEach { it.deleteRecursively() }
+        folder.listFiles().orEmpty().forEach { File(it, DATA).deleteRecursively() }
+        session.addListener(object : AlertListener {
+            val t0 = System.nanoTime()
+            override fun types(): IntArray? = null
+            override fun alert(alert: Alert<*>) {
+                val m = alert.message()
+                if (Regex("connect|DISCONN|state|resume|check|peer.*INTEREST|paused|started|add_peer|finished:|sequential|candidates|error|file prio", RegexOption.IGNORE_CASE).containsMatchIn(m) && !Regex("block|PIECE|READ|WRITE|tick|QUEUE").containsMatchIn(m))
+                    println("LT %.2f %s: %s".format((System.nanoTime() - t0) / 1e9, alert.type(), m.take(260)))
+            }
+        })
         session.addListener(object : AlertListener {
             override fun types() = LISTENING_FOR
             override fun alert(alert: Alert<*>) {
@@ -77,7 +88,7 @@ class TorrentEngine(
         })
     }
 
-    /** Opens a magnet link, carrying on from what is already on the phone. */
+    /** Opens a magnet link. */
     fun openLink(link: String): Torrent = add(
         try {
             AddTorrentParams.parseMagnetUri(link)
@@ -101,7 +112,7 @@ class TorrentEngine(
     /** Opens one that was used before. */
     @Synchronized fun openSaved(id: String): Torrent {
         open[id]?.let { return it }
-        val params = readProgress(id) ?: throw MediaException("That torrent isn't on your phone any more.")
+        val params = readProgress(id) ?: throw MediaException("That torrent isn't in your list any more.")
         return add(params, null)
     }
 
@@ -126,7 +137,7 @@ class TorrentEngine(
             saved.trackers = (saved.trackers + asked.trackers).distinct()
             saved.peers(saved.peers() + asked.peers())
         } ?: asked
-        params.savePath = File(home, "data").apply { mkdirs() }.path
+        params.savePath = File(home, DATA).apply { mkdirs() }.path
         params.torrentInfo?.let { info -> params.filePriorities(only(info.numFiles(), setOfNotNull(TorrentFile.likeliest(list(info))?.index))) }
         params.swig().set_piece_priorities(byte_vector())
         params.flags = params.flags
@@ -157,7 +168,12 @@ class TorrentEngine(
         val saved = File(File(folder, id), PROGRESS).takeIf { it.exists() } ?: return null
         val error = error_code()
         val params = libtorrent.read_resume_data_ex(Vectors.bytes2byte_vector(saved.readBytes()), error)
-        return if (error.value() == 0) AddTorrentParams(params) else null
+        if (error.value() != 0) return null
+        // It was saved while it still had its data.
+        params.set_have_pieces(bitfield())
+        params.set_verified_pieces(bitfield())
+        params.set_unfinished_pieces(int_bitfield_map())
+        return AddTorrentParams(params)
     }
 
     private fun start() {
@@ -172,6 +188,9 @@ class TorrentEngine(
             stopTrackerTimeout(1)
             alertQueueSize(10_000)
             setInteger(settings_pack.int_types.min_reconnect_time.swigValue(), 10)
+            // It can't read Android's list of certificates, so checking would shut out every secure tracker. They only
+            // suggest who to ask, and what arrives is always checked against the torrent itself.
+            setBoolean(settings_pack.bool_types.validate_https_trackers.swigValue(), false)
             setBoolean(settings_pack.bool_types.close_redundant_connections.swigValue(), false)
             adjustSettings(this)
         }
@@ -190,7 +209,10 @@ class TorrentEngine(
         torrent.finish()
         open.remove(id)
         session.remove(torrent.handle)
-        log.add("closed torrent $id")
+        // The client may still be putting its last few pieces away.
+        Thread.sleep(300)
+        File(File(folder, id), DATA).deleteRecursively()
+        log.add("closed torrent $id and cleared its download")
         if (open.isEmpty()) {
             shutdown?.cancel(false)
             shutdown = timer.schedule(::stop, 60, TimeUnit.SECONDS)
@@ -209,13 +231,11 @@ class TorrentEngine(
         .sortedByDescending { File(it, NAME).lastModified() }
         .map { home ->
             val name = runCatching { File(home, NAME).readText() }.getOrDefault("Torrent")
-            SavedTorrent(home.name, name, File(home, "data").walk().filter { it.isFile }.sumOf(spaceUsed))
+            SavedTorrent(home.name, name)
         }
 
     fun delete(id: String) {
         close(id)
-        // The client may still be putting its last few pieces away.
-        Thread.sleep(300)
         File(folder, id).deleteRecursively()
     }
 
@@ -396,7 +416,7 @@ class TorrentEngine(
             streamer.fail(problem!!)
         }
 
-        /** Remembers what has arrived, so that it doesn't need checking or downloading again. */
+        /** Remembers what this torrent is and who has it, so that it can be opened again without the link. */
         private fun save() = synchronized(gate) {
             if (ended || files == null) return@synchronized
             savedAt = System.nanoTime()
@@ -420,6 +440,7 @@ class TorrentEngine(
     private companion object {
         const val PROGRESS = "progress"
         const val NAME = "name"
+        const val DATA = "data"
         const val SAVE_EVERY_NANOS = 20_000_000_000L
         val BUSY = setOf(
             org.libtorrent4j.TorrentStatus.State.CHECKING_FILES, org.libtorrent4j.TorrentStatus.State.CHECKING_RESUME_DATA,
