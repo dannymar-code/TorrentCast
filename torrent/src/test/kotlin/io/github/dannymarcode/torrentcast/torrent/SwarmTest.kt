@@ -19,14 +19,17 @@ import org.junit.Test
 import org.libtorrent4j.SessionManager
 import org.libtorrent4j.SessionParams
 import org.libtorrent4j.SettingsPack
-import org.libtorrent4j.TorrentBuilder
 import org.libtorrent4j.TorrentInfo
 import org.libtorrent4j.swig.settings_pack
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.RandomAccessFile
+import java.io.SequenceInputStream
 import java.net.HttpURLConnection
 import java.net.ServerSocket
 import java.net.URI
+import java.security.MessageDigest
+import java.util.Collections
 import kotlin.random.Random
 
 /**
@@ -72,9 +75,48 @@ class SwarmTest {
 
     private fun engine(name: String = "phone") = TorrentEngine(File(work, name), log, { stayHome(it) }).also { engines += it }
 
+    /**
+     * Describes a folder as a torrent, and gives its hash. Done by hand because the torrent library's own way maps files
+     * into memory, which takes over signals that Java needs. The app itself never makes torrents.
+     */
+    private fun describe(folder: File, pieceSize: Int): Pair<ByteArray, String> {
+        val files = folder.walk().filter { it.isFile }.sortedBy { it.path }.toList()
+        val hashes = ByteArrayOutputStream()
+        SequenceInputStream(Collections.enumeration(files.map { it.inputStream() })).buffered(pieceSize).use { all ->
+            while (true) {
+                val piece = ByteArray(pieceSize)
+                var size = 0
+                while (size < pieceSize) {
+                    val count = all.read(piece, size, pieceSize - size)
+                    if (count < 0) break
+                    size += count
+                }
+                if (size == 0) break
+                hashes.write(MessageDigest.getInstance("SHA-1").digest(piece.copyOf(size)))
+                if (size < pieceSize) break
+            }
+        }
+        val info = ByteArrayOutputStream().apply {
+            val text = { it: String -> it.toByteArray().let { bytes -> write("${bytes.size}:".toByteArray()); write(bytes) } }
+            write("d5:filesl".toByteArray())
+            for (file in files) {
+                write("d6:lengthi${file.length()}e4:pathl".toByteArray())
+                file.relativeTo(folder).path.split('/').forEach(text)
+                write("ee".toByteArray())
+            }
+            write("e4:name".toByteArray())
+            text(folder.name)
+            write("12:piece lengthi${pieceSize}e6:pieces${hashes.size()}:".toByteArray())
+            write(hashes.toByteArray())
+            write("e".toByteArray())
+        }.toByteArray()
+        val hash = MessageDigest.getInstance("SHA-1").digest(info).joinToString("") { "%02x".format(it) }
+        return "d4:info".toByteArray() + info + "e".toByteArray() to hash
+    }
+
     /** Shares the folder and gives the link to it. */
     private fun share(bytesPerSecond: Int, pieceSize: Int = 256 * 1024): Pair<String, ByteArray> {
-        val contents = TorrentBuilder().path(shared).pieceSize(pieceSize).generate().entry().bencode()
+        val (contents, hash) = describe(shared, pieceSize)
         val port = ServerSocket(0).use { it.localPort }
         seeder.start(SessionParams(SettingsPack().also { stayHome(it, port) }).apply { setPosixDiskIO() })
         val info = TorrentInfo(contents)
@@ -82,9 +124,7 @@ class SwarmTest {
         val handle = generateSequence { Thread.sleep(50); seeder.find(info.infoHash()) }.first { it != null }
         handle!!.uploadLimit = bytesPerSecond
         waitFor("seeding") { handle.status(true).isSeeding }
-        val hashes = info.infoHashes()
-        val hash = if (hashes.hasV1()) "btih:${hashes.v1.toHex()}" else error("no v1 hash")
-        return "magnet:?xt=urn:$hash&dn=Night+Harbour&x.pe=127.0.0.1:$port" to contents
+        return "magnet:?xt=urn:btih:$hash&dn=Night+Harbour&x.pe=127.0.0.1:$port" to contents
     }
 
     private fun waitFor(what: String, seconds: Int = 30, condition: () -> Boolean) {
