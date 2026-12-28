@@ -175,6 +175,9 @@ class TorrentEngine(
             setBoolean(settings_pack.bool_types.close_redundant_connections.swigValue(), false)
             adjustSettings(this)
         }
+        // The default maps files into memory and catches the faults that can cause. That takes over the signals which
+        // Java relies on for its own purposes, and ends the whole app at random.
+        params.setPosixDiskIO()
         session.start(params)
         log.add("torrent client started")
     }
@@ -253,7 +256,8 @@ class TorrentEngine(
         private var savedAt = System.nanoTime()
         @Volatile private var saving: CountDownLatch? = null
 
-        internal fun lookForFiles() = synchronized(this) {
+        // Holds the gate throughout, as the details belong to the client and go when the torrent does.
+        internal fun lookForFiles() = synchronized(gate) {
             if (files != null || ended) return@synchronized
             val info = handle.torrentFile()?.takeIf { it.isValid } ?: return@synchronized
             val listed = info.files()
@@ -262,7 +266,7 @@ class TorrentEngine(
             val found = list(info)
             // Begin with the likeliest file while someone chooses. Wanting nothing at all, even for a moment, makes the
             // client think it has finished, so it hangs up on everyone and doesn't call them back for a while.
-            synchronized(gate) { TorrentFile.likeliest(found)?.let { handle.prioritizeFiles(only(info.numFiles(), setOf(it.index))) } }
+            TorrentFile.likeliest(found)?.let { handle.prioritizeFiles(only(info.numFiles(), setOf(it.index))) }
             name = info.name()
             home.mkdirs()
             File(home, NAME).writeText(name)

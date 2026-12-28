@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kind: [plain, plain2, perturb, gc]
+        kind: [gc, gc2, perturb]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -22,10 +22,10 @@ jobs:
           mkdir -p /tmp/native
           cc -O2 -fPIC -shared native/piecememory.c -o /tmp/native/libpiecememory.so -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux"
           export TORRENTCAST_NATIVE=/tmp/native KIND=${{ matrix.kind }}
-          [ $KIND = perturb ] && export MALLOC_PERTURB_=165 MALLOC_CHECK_=3
-          [ $KIND = gc ] && export STRESS_GC=1
+          [ $KIND = perturb ] && export MALLOC_PERTURB_=165 MALLOC_CHECK_=3 TORRENTCAST_STRESS=1
+          [ $KIND = gc ] && export TORRENTCAST_STRESS=1
           ulimit -c unlimited
-          for i in 1 2 3 4; do
+          for i in 1 2 3 4 5 6; do
             echo "=== round $i"
             timeout 400 gradle --no-daemon :torrent:test --tests '*SwarmTest*' --rerun || break
           done
