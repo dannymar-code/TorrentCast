@@ -5,7 +5,6 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
-import android.system.Os
 import android.util.Log
 import io.github.dannymarcode.torrentcast.core.ActivityLog
 import io.github.dannymarcode.torrentcast.core.MediaException
@@ -50,7 +49,12 @@ data class TorrentsState(
     val saved: List<SavedTorrent> = emptyList(),
     val browsing: Browsing? = null,
     val download: Download? = null,
+    /** How far each torrent was watched, by its id. */
+    val watched: Map<String, Watched> = emptyMap(),
 )
+
+/** What was last played from a torrent. */
+data class Watched(val title: String, val positionMs: Long, val finished: Boolean)
 
 /** Which torrent a video is in, or null if it's an ordinary file. */
 val Video.torrentId: String? get() = uri.torrentId
@@ -68,11 +72,13 @@ class Torrents(private val context: Context, private val log: ActivityLog) {
     private val worker = Dispatchers.IO.limitedParallelism(1)
     private val folder = File(context.filesDir, "torrents")
     private val engine by lazy {
-        TorrentEngine(folder, log, spaceUsed = { file -> runCatching { Os.stat(file.path).st_blocks * 512 }.getOrDefault(0) })
+        TorrentEngine(folder, log)
     }
 
     private val mutableState = MutableStateFlow(TorrentsState())
     val state: StateFlow<TorrentsState> = mutableState.asStateFlow()
+
+    private val history = context.getSharedPreferences("watched", Context.MODE_PRIVATE)
 
     private lateinit var player: Player
     private var lookup: Job? = null
@@ -134,7 +140,8 @@ class Torrents(private val context: Context, private val log: ActivityLog) {
     private fun refreshSaved() {
         scope.launch {
             val saved = withContext(worker) { engine.saved() }
-            mutableState.update { it.copy(saved = saved) }
+            val watched = saved.mapNotNull { torrent -> readWatched(torrent.id)?.let { torrent.id to it } }.toMap()
+            mutableState.update { it.copy(saved = saved, watched = watched) }
         }
     }
 
@@ -224,10 +231,23 @@ class Torrents(private val context: Context, private val log: ActivityLog) {
         tidy()
     }
 
-    /** Frees up the space a torrent takes. */
+    /** Notes how far a video in a torrent has been watched, to show in the list. */
+    fun noteWatched(video: Video, positionMs: Long, finished: Boolean = false) {
+        val id = video.torrentId ?: return
+        history.edit().putString(id, "$finished/$positionMs/${video.title}").apply()
+        mutableState.update { it.copy(watched = it.watched + (id to Watched(video.title, positionMs, finished))) }
+    }
+
+    private fun readWatched(id: String): Watched? {
+        val (finished, position, title) = history.getString(id, null)?.split('/', limit = 3)?.takeIf { it.size == 3 } ?: return null
+        return Watched(title, position.toLongOrNull() ?: 0, finished == "true")
+    }
+
+    /** Takes a torrent off the list. */
     fun delete(torrent: SavedTorrent) {
         if (player.state.value.now?.video?.torrentId == torrent.id) player.stop()
         mutableState.update { state -> state.copy(saved = state.saved - torrent) }
+        history.edit().remove(torrent.id).apply()
         scope.launch {
             withContext(worker) { engine.delete(torrent.id) }
             refreshSaved()

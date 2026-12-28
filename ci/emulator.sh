@@ -20,7 +20,7 @@ adb shell "am start -a android.intent.action.VIEW -d 'magnet:?xt=urn:btih:toosho
 wait_for "isn.t a magnet link" || exit 1
 show_screen
 adb shell input keyevent BACK
-wait_for 'text="Paste"' || exit 1
+wait_for 'text="Night Train S01E02"' || exit 1
 
 echo "--- opening a video"
 tap 'Night Train S01E02'

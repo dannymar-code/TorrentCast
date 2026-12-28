@@ -232,7 +232,7 @@ class SwarmTest {
         waitFor("the rest") { stream.isComplete }
     }
 
-    @Test fun `carries on where it left off, even without anyone to download from`() {
+    @Test fun `forgets the download when closed but can still open it again`() {
         val original = makeFiles()
         val (link, contents) = share(bytesPerSecond = 20_000_000)
         val first = engine()
@@ -240,24 +240,32 @@ class SwarmTest {
         waitFor("the list of files") { torrent.files != null }
         val stream = torrent.stream(torrent.files!!.single { it.name == "Night Harbour.mkv" })
         stream.bytes(0, 5_000_000)
+        val data = File(work, "phone/${torrent.id}/data")
+        assertTrue(data.walk().any { it.isFile })
         val waiting = kotlin.concurrent.thread { runCatching { stream.bytes(79_000_000, 1000) } }
-        first.close()
+        first.close(torrent.id)
         waiting.join(3000)
         assertFalse("closing lets go of readers", waiting.isAlive)
-        seeder.stop()
+        assertFalse("nothing downloaded is kept", data.exists())
+        assertEquals("Night Harbour", first.saved().single().name)
+        first.close()
 
+        // As if the app had been ended while playing.
+        data.mkdirs()
+        File(data, "leftover.mkv").writeBytes(ByteArray(1000))
         val second = engine()
-        val saved = second.saved().single()
-        assertEquals("Night Harbour", saved.name)
-        val again = second.openSaved(saved.id)
-        waitFor("the list of files") { again.files != null }
+        assertFalse("leftovers are cleared", data.exists())
+        val again = second.openSaved(second.saved().single().id)
+        assertEquals("known without asking anyone", 4, again.files?.size)
         val resumed = again.stream(again.files!!.single { it.name == "Night Harbour.mkv" })
-        assertTrue("${resumed.readyFrom(0)} bytes kept", resumed.readyFrom(0) >= 5_000_000)
-        assertArrayEquals(original(original, 0, 5_000_000), resumed.bytes(0, 5_000_000))
-        assertEquals("a torrent file for the same thing is recognised", saved.id, second.openFile(contents).id)
-        second.delete(saved.id)
+        assertTrue("starts from nothing: ${resumed.progress}", resumed.progress < 0.1)
+        resumed.prepareFor(50_000_000)
+        assertArrayEquals(original(original, 50_000_000, 1_000_000), resumed.bytes(50_000_000, 1_000_000))
+        assertTrue("only from there on: ${resumed.progress}", resumed.progress < 0.6)
+        assertEquals("a torrent file for the same thing is recognised", again.id, second.openFile(contents).id)
+        second.delete(again.id)
         assertEquals(emptyList<SavedTorrent>(), second.saved())
-        assertFalse(File(work, "phone/${saved.id}").exists())
+        assertFalse(File(work, "phone/${again.id}").exists())
     }
 
     @Test fun `pauses away from Wi-Fi and says when a link is bad`() {

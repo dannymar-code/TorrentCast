@@ -197,6 +197,8 @@ class Player(private val context: Context, private val log: ActivityLog, private
         val selection = state.value.selection ?: return
         val from = if (fromStart) 0 else selection.resumeAtMs
         val begin = {
+            // Of whatever this one is taking over from.
+            savePosition()
             dismissSelection()
             recoveries = 0
             start(selection.video, selection.info, selection.tracks, from, Mode.DIRECT, selection.settings)
@@ -622,6 +624,7 @@ class Player(private val context: Context, private val log: ActivityLog, private
 
     private fun savePosition() {
         val now = state.value.now ?: return
+        torrents.noteWatched(now.video, now.positionMs)
         positions.edit().apply {
             if (now.positionMs > 30_000) putLong(key(now.video), now.positionMs) else remove(key(now.video))
         }.apply()
@@ -698,6 +701,7 @@ class Player(private val context: Context, private val log: ActivityLog, private
                     stoppedEarly(current, "it says it finished at ${now.positionMs / 1000} s")
                 } else {
                     positions.edit().remove(key(now.video)).apply()
+                    torrents.noteWatched(now.video, 0, finished = true)
                     clearPlayback()
                 }
             }
