@@ -1,0 +1,248 @@
+package io.github.dannymarcode.torrentcast.torrent
+
+import io.github.dannymarcode.torrentcast.core.ActivityLog
+import io.github.dannymarcode.torrentcast.core.DeviceProfile
+import io.github.dannymarcode.torrentcast.core.HlsSession
+import io.github.dannymarcode.torrentcast.core.MediaException
+import io.github.dannymarcode.torrentcast.core.MediaServer
+import io.github.dannymarcode.torrentcast.core.Planner
+import io.github.dannymarcode.torrentcast.core.Tools
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Before
+import org.junit.Test
+import org.libtorrent4j.SessionManager
+import org.libtorrent4j.SessionParams
+import org.libtorrent4j.SettingsPack
+import org.libtorrent4j.TorrentBuilder
+import org.libtorrent4j.TorrentInfo
+import org.libtorrent4j.swig.settings_pack
+import java.io.File
+import java.io.RandomAccessFile
+import java.net.HttpURLConnection
+import java.net.ServerSocket
+import java.net.URI
+import kotlin.random.Random
+
+/**
+ * The real torrent client downloading from a second one on this same machine. Nothing here
+ * touches the internet.
+ */
+class SwarmTest {
+    private val work = File.createTempFile("swarm", "").apply { delete(); mkdirs() }
+    private val shared = File(work, "shared/Night Harbour").apply { mkdirs() }
+    private val seeder = SessionManager()
+    private val log = ActivityLog()
+    private val engines = mutableListOf<TorrentEngine>()
+
+    @Before fun nativePresent() = assumeTrue(
+        "needs the torrent client's native part",
+        System.getProperty("java.library.path").split(':').any { File(it, "libtorrent4j.so").exists() },
+    )
+
+    @After fun tidy() {
+        println(log)
+        engines.forEach { it.close() }
+        seeder.stop()
+        work.deleteRecursively()
+    }
+
+    private fun stayHome(settings: SettingsPack, port: Int = 0) {
+        settings.listenInterfaces("127.0.0.1:$port")
+        settings.setEnableDht(false)
+        settings.setEnableLsd(false)
+        settings.setBoolean(settings_pack.bool_types.enable_upnp.swigValue(), false)
+        settings.setBoolean(settings_pack.bool_types.enable_natpmp.swigValue(), false)
+    }
+
+    private fun engine(name: String = "phone") = TorrentEngine(File(work, name), log, { stayHome(it) }).also { engines += it }
+
+    /** Shares the folder and gives the link to it. */
+    private fun share(bytesPerSecond: Int, pieceSize: Int = 256 * 1024): Pair<String, ByteArray> {
+        val contents = TorrentBuilder().path(shared).pieceSize(pieceSize).generate().entry().bencode()
+        val port = ServerSocket(0).use { it.localPort }
+        seeder.start(SessionParams(SettingsPack().also { stayHome(it, port) }))
+        val info = TorrentInfo(contents)
+        seeder.download(info, shared.parentFile)
+        val handle = generateSequence { Thread.sleep(50); seeder.find(info.infoHash()) }.first { it != null }
+        handle!!.uploadLimit = bytesPerSecond
+        waitFor("seeding") { handle.status(true).isSeeding }
+        val hashes = info.infoHashes()
+        val hash = if (hashes.hasV1()) "btih:${hashes.v1.toHex()}" else error("no v1 hash")
+        return "magnet:?xt=urn:$hash&dn=Night+Harbour&x.pe=127.0.0.1:$port" to contents
+    }
+
+    private fun waitFor(what: String, seconds: Int = 30, condition: () -> Boolean) {
+        val until = System.nanoTime() + seconds * 1_000_000_000L
+        while (!condition()) {
+            check(System.nanoTime() < until) { "gave up waiting for $what\n$log" }
+            Thread.sleep(50)
+        }
+    }
+
+    private fun Streamer.StreamedFile.bytes(position: Long, length: Int): ByteArray = open().use { reader ->
+        val result = ByteArray(length)
+        val some = ByteArray(64 * 1024)
+        var done = 0
+        while (done < length) {
+            val count = reader.read(position + done, some, minOf(some.size, length - done))
+            some.copyInto(result, done, 0, count)
+            done += count
+        }
+        result
+    }
+
+    private fun original(file: File, position: Long, length: Int) =
+        RandomAccessFile(file, "r").use { it.seek(position); ByteArray(length).also(it::readFully) }
+
+    private fun makeFiles(): File {
+        File(shared, "about.txt").writeText("hello")
+        File(shared, "Night Harbour.srt").writeText("1\n00:00:01,000 --> 00:00:02,000\nHello\n".repeat(50))
+        File(shared, "extras").mkdirs()
+        File(shared, "extras/bonus.mkv").writeBytes(Random(2).nextBytes(9_000_001))
+        return File(shared, "Night Harbour.mkv").apply { writeBytes(Random(1).nextBytes(80_000_123)) }
+    }
+
+    @Test fun `streams from a magnet link while it downloads`() {
+        val original = makeFiles()
+        val (link, _) = share(bytesPerSecond = 16_000_000)
+        val torrent = engine().openLink(link)
+        assertEquals("Night Harbour", torrent.name)
+        waitFor("the list of files") { torrent.files != null }
+        assertEquals(setOf("about.txt", "Night Harbour.srt", "Night Harbour.mkv", "bonus.mkv"), torrent.files!!.map { it.name }.toSet())
+        val video = torrent.files!!.filter { it.isVideo }.maxBy { it.size }
+        assertEquals("Night Harbour.mkv", video.name)
+
+        val stream = torrent.stream(video)
+        assertEquals(original.length(), stream.size)
+        assertArrayEquals(original(original, 0, 300_000), stream.bytes(0, 300_000))
+        println("beginning after %.0f%%".format(stream.progress * 100))
+        assertTrue("the beginning came first: ${stream.progress}", stream.progress < 0.5)
+        assertArrayEquals(original(original, original.length() - 5000, 5000), stream.bytes(original.length() - 5000, 5000))
+        assertTrue("the end came early too: ${stream.progress}", stream.progress < 0.6)
+
+        val subtitles = torrent.stream(torrent.files!!.single { it.isSubtitle }, main = false)
+        assertArrayEquals(File(shared, "Night Harbour.srt").readBytes(), subtitles.bytes(0, subtitles.size.toInt()))
+
+        waitFor("speed") { torrent.figures().rate > 0 }
+        assertEquals(1, torrent.figures().peers)
+
+        waitFor("the whole film") { stream.isComplete }
+        assertArrayEquals(original(original, 40_000_000, 3_000_000), stream.bytes(40_000_000, 3_000_000))
+        assertFalse("a film that wasn't chosen is left alone", File(work, "phone").walk().any { it.name == "bonus.mkv" && it.length() > 1_000_000 })
+    }
+
+    @Test fun `a jump is served before what lies between`() {
+        val original = makeFiles()
+        val (link, _) = share(bytesPerSecond = 6_000_000)
+        val torrent = engine().openLink(link)
+        waitFor("the list of files") { torrent.files != null }
+        val stream = torrent.stream(torrent.files!!.single { it.name == "Night Harbour.mkv" })
+        stream.bytes(0, 1_000_000)
+        val begun = System.nanoTime()
+        assertArrayEquals(original(original, 60_000_000, 2_000_000), stream.bytes(60_000_000, 2_000_000))
+        val took = (System.nanoTime() - begun) / 1e9
+        println("jump took %.1f s at %.0f%%".format(took, stream.progress * 100))
+        assertTrue("jumped with ${stream.progress} here", stream.progress < 0.5)
+        waitFor("carrying on from there") { stream.readyFrom(60_000_000) > 8_000_000 }
+        assertTrue("the part jumped over waits", stream.readyFrom(0) < 45_000_000)
+        waitFor("the rest") { stream.isComplete }
+    }
+
+    @Test fun `carries on where it left off, even without anyone to download from`() {
+        val original = makeFiles()
+        val (link, contents) = share(bytesPerSecond = 20_000_000)
+        val first = engine()
+        val torrent = first.openLink(link)
+        waitFor("the list of files") { torrent.files != null }
+        val stream = torrent.stream(torrent.files!!.single { it.name == "Night Harbour.mkv" })
+        stream.bytes(0, 5_000_000)
+        val waiting = kotlin.concurrent.thread { runCatching { stream.bytes(79_000_000, 1000) } }
+        first.close()
+        waiting.join(3000)
+        assertFalse("closing lets go of readers", waiting.isAlive)
+        seeder.stop()
+
+        val second = engine()
+        val saved = second.saved().single()
+        assertEquals("Night Harbour", saved.name)
+        val again = second.openSaved(saved.id)
+        waitFor("the list of files") { again.files != null }
+        val resumed = again.stream(again.files!!.single { it.name == "Night Harbour.mkv" })
+        assertTrue("${resumed.readyFrom(0)} bytes kept", resumed.readyFrom(0) >= 5_000_000)
+        assertArrayEquals(original(original, 0, 5_000_000), resumed.bytes(0, 5_000_000))
+        assertEquals("a torrent file for the same thing is recognised", saved.id, second.openFile(contents).id)
+        second.delete(saved.id)
+        assertEquals(emptyList<SavedTorrent>(), second.saved())
+        assertFalse(File(work, "phone/${saved.id}").exists())
+    }
+
+    @Test fun `pauses away from Wi-Fi and says when a link is bad`() {
+        makeFiles()
+        val (link, contents) = share(bytesPerSecond = 3_000_000)
+        val engine = engine()
+        assertThrows(MediaException::class.java) { engine.openLink("magnet:?xt=urn:btih:zzz") }
+        assertThrows(MediaException::class.java) { engine.openFile("not a torrent".toByteArray()) }
+        engine.allowDownloading(false)
+        val torrent = engine.openFile(contents)
+        val stream = torrent.stream(torrent.files!!.single { it.name == "Night Harbour.mkv" })
+        Thread.sleep(2000)
+        assertEquals(0.0, stream.progress, 0.0)
+        engine.allowDownloading(true)
+        assertEquals(torrent.id, engine.openLink(link).id)
+        engine.close(torrent.id)
+        engine.openLink(link).let { again ->
+            waitFor("files") { again.files != null }
+            val video = again.stream(again.files!!.single { it.name == "Night Harbour.mkv" })
+            waitFor("the download") { video.progress > 0 }
+        }
+    }
+
+    /** A film that is still arriving goes all the way to what a Chromecast would fetch. */
+    @Test fun `converts for the TV while it downloads`() {
+        val ffmpeg = System.getenv("TORRENTCAST_FFMPEG").orEmpty()
+        val probe = System.getenv("TORRENTCAST_PROBE").orEmpty()
+        assumeTrue(ffmpeg.isNotEmpty() && probe.isNotEmpty())
+        val film = File(shared, "film.mkv")
+        val made = ProcessBuilder(
+            ffmpeg, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=24:d=120", "-f", "lavfi", "-i", "sine=duration=120",
+            "-vf", "noise=alls=20:allf=t", "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "4M", "-g", "48", "-c:a", "ac3", "-ac", "6", film.path,
+        ).inheritIO().start().waitFor()
+        assertEquals(0, made)
+        println("film is ${film.length() / 1_000_000} MB")
+        val (link, _) = share(bytesPerSecond = 2_000_000)
+        val torrent = engine().openLink(link)
+        waitFor("the list of files") { torrent.files != null }
+        val stream = torrent.stream(torrent.files!!.single())
+
+        val tools = Tools(ffmpeg, probe)
+        MediaServer().use { server ->
+            val entry = server.publish(stream)
+            val begun = System.nanoTime()
+            val plan = Planner.plan(tools.probe(entry.sourceUrl()), "film.mkv", DeviceProfile())
+            println("known after %.1f s and %.0f%%".format((System.nanoTime() - begun) / 1e9, stream.progress * 100))
+            val session = HlsSession(plan, tools, File(work, "hls"), log, sourceUrl = entry::sourceUrl)
+            try {
+                entry.serveSession(session)
+                session.prepare(0)
+                println("ready to play after %.1f s and %.0f%%".format((System.nanoTime() - begun) / 1e9, stream.progress * 100))
+                assertTrue("only needs the beginning: ${stream.progress}", stream.progress < 0.6)
+                val last = plan.segments.lastIndex
+                for (n in listOf(0, 1, last - 1, last, 2, 3)) {
+                    val connection = URI(entry.playlistUrl("127.0.0.1").replace("index.m3u8", "$n.ts")).toURL().openConnection() as HttpURLConnection
+                    assertEquals("part $n: ${session.lastError}", 200, connection.responseCode)
+                    val size = connection.inputStream.use { it.readBytes() }.size
+                    println("part $n is ${size / 1000} kB, ${"%.0f".format(stream.progress * 100)}% downloaded")
+                    assertTrue(size > 100_000 && size % 188 == 0)
+                }
+            } finally {
+                session.close()
+            }
+        }
+    }
+}

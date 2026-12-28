@@ -1,0 +1,498 @@
+@file:OptIn(ExperimentalMaterial3Api::class)
+
+package io.github.dannymarcode.torrentcast.ui
+
+import android.graphics.Bitmap
+import android.os.Build
+import android.util.Size
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import io.github.dannymarcode.torrentcast.LiveFigures
+import io.github.dannymarcode.torrentcast.NowPlaying
+import io.github.dannymarcode.torrentcast.Phase
+import io.github.dannymarcode.torrentcast.PlayerState
+import io.github.dannymarcode.torrentcast.R
+import io.github.dannymarcode.torrentcast.Selection
+import io.github.dannymarcode.torrentcast.Subtitles
+import io.github.dannymarcode.torrentcast.Tracks
+import io.github.dannymarcode.torrentcast.Video
+import io.github.dannymarcode.torrentcast.core.MediaInfo
+import io.github.dannymarcode.torrentcast.core.Mode
+import io.github.dannymarcode.torrentcast.core.Plan
+import io.github.dannymarcode.torrentcast.core.StreamSettings
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+class TorrentCastActions(
+    val allowVideos: () -> Unit = {},
+    val browse: () -> Unit = {},
+    val select: (Video) -> Unit = {},
+    val dismissSelection: () -> Unit = {},
+    val changeSelection: (Tracks) -> Unit = {},
+    val changeSelectionSettings: (StreamSettings) -> Unit = {},
+    val changeSettings: (StreamSettings) -> Unit = {},
+    val play: (fromStart: Boolean) -> Unit = {},
+    val pickSubtitles: ((Subtitles.External) -> Unit) -> Unit = {},
+    val changeTracks: (Tracks) -> Unit = {},
+    val togglePause: () -> Unit = {},
+    val seekTo: (Long) -> Unit = {},
+    val setVolume: (Float) -> Unit = {},
+    val convertInstead: () -> Unit = {},
+    val retry: () -> Unit = {},
+    val stop: () -> Unit = {},
+    val liveFigures: () -> LiveFigures? = { null },
+    /** Slow, so not for the main thread. */
+    val measureSimilarity: () -> Double? = { null },
+    val recentActivity: () -> String = { "" },
+)
+
+@Composable
+fun TorrentCastScreen(
+    state: PlayerState,
+    videos: List<Video>?,
+    canReadVideos: Boolean,
+    actions: TorrentCastActions,
+    castButton: @Composable () -> Unit,
+) {
+    var playerOpen by rememberSaveable { mutableStateOf(false) }
+    val now = state.now
+    // Show the controls as soon as something starts, but let people go back to the list.
+    LaunchedEffect(now?.video) { playerOpen = now != null }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            TopAppBar(
+                title = { Text("TorrentCast", fontWeight = FontWeight.SemiBold) },
+                actions = {
+                    IconButton(onClick = actions.browse) {
+                        Icon(painterResource(R.drawable.ic_folder), contentDescription = "Browse files")
+                    }
+                    castButton()
+                    MoreMenu(actions.recentActivity)
+                },
+            )
+        },
+        bottomBar = { if (now != null) MiniPlayer(now, state.device, actions) { playerOpen = true } },
+    ) { padding ->
+        Column(Modifier.padding(padding).fillMaxSize()) {
+            state.castProblem?.let {
+                Text(it, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
+            }
+            when {
+                !canReadVideos -> EmptyList(
+                    "Let TorrentCast see your videos to list them here. You can also open a single file instead.",
+                    "Allow access" to actions.allowVideos, "Browse files" to actions.browse,
+                )
+                videos == null -> Unit
+                videos.isEmpty() -> EmptyList(
+                    "No videos found on this phone. If yours is somewhere unusual, browse to it.",
+                    "Browse files" to actions.browse,
+                )
+                else -> VideoList(videos, actions.select)
+            }
+        }
+    }
+
+    state.selection?.let { selection ->
+        ModalBottomSheet(
+            onDismissRequest = actions.dismissSelection,
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        ) { SelectionDetails(selection, state, actions) }
+    }
+
+    AnimatedVisibility(playerOpen && now != null, enter = slideInVertically { it }, exit = slideOutVertically { it }) {
+        BackHandler { playerOpen = false }
+        // Keeps the last contents on screen while sliding away.
+        var shown by remember { mutableStateOf(now) }
+        if (now != null) shown = now
+        shown?.let { PlayerPage(it, state, actions) { playerOpen = false } }
+    }
+}
+
+@Composable
+private fun EmptyList(message: String, vararg buttons: Pair<String, () -> Unit>) {
+    Column(
+        Modifier.fillMaxSize().padding(32.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(message, textAlign = TextAlign.Center, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        buttons.forEachIndexed { i, (label, action) ->
+            if (i == 0) Button(action) { Text(label) } else OutlinedButton(action) { Text(label) }
+        }
+    }
+}
+
+@Composable
+private fun VideoList(videos: List<Video>, onSelect: (Video) -> Unit) {
+    var search by rememberSaveable { mutableStateOf("") }
+    val shown = remember(videos, search) {
+        videos.filter { search.isBlank() || it.fileName.contains(search.trim(), true) || it.folder.contains(search.trim(), true) }
+    }
+    LazyColumn(contentPadding = PaddingValues(bottom = 16.dp)) {
+        item {
+            OutlinedTextField(
+                search, { search = it }, Modifier.fillMaxWidth().padding(16.dp, 4.dp, 16.dp, 8.dp),
+                placeholder = { Text("Search videos") }, singleLine = true, shape = RoundedCornerShape(14.dp),
+                trailingIcon = {
+                    if (search.isNotEmpty()) IconButton({ search = "" }) {
+                        Icon(painterResource(R.drawable.ic_close), "Clear search")
+                    }
+                },
+            )
+        }
+        items(shown, key = { it.uri.toString() }) { video ->
+            Row(
+                Modifier.fillMaxWidth().clickable { onSelect(video) }.padding(16.dp, 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Thumbnail(video, Modifier.width(112.dp).aspectRatio(16f / 9))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(video.title, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyLarge)
+                    val facts = listOfNotNull(
+                        formatTime(video.durationMs).takeIf { video.durationMs > 0 },
+                        formatSize(video.size), video.folder.ifBlank { null },
+                    )
+                    Text(
+                        facts.joinToString(" · "), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+        if (shown.isEmpty()) item {
+            Text("Nothing matches “$search”.", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun Thumbnail(video: Video, modifier: Modifier) {
+    val resolver = LocalContext.current.contentResolver
+    val picture by produceState<Bitmap?>(null, video.uri) {
+        if (Build.VERSION.SDK_INT >= 29) value = withContext(Dispatchers.IO) {
+            runCatching { resolver.loadThumbnail(video.uri, Size(640, 360), null) }.getOrNull()
+        }
+    }
+    Box(
+        modifier.clip(RoundedCornerShape(10.dp)).background(MaterialTheme.colorScheme.surfaceContainerHigh),
+        contentAlignment = Alignment.Center,
+    ) {
+        picture?.let {
+            Image(it.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        } ?: Icon(painterResource(R.drawable.ic_film), null, tint = MaterialTheme.colorScheme.outline)
+    }
+}
+
+@Composable
+fun SelectionDetails(selection: Selection, state: PlayerState, actions: TorrentCastActions) {
+    val device = state.device
+    val info = selection.info
+    Column(
+        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp, 0.dp, 24.dp, 24.dp).navigationBarsPadding(),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Text(selection.video.title, style = MaterialTheme.typography.titleLarge, maxLines = 3, overflow = TextOverflow.Ellipsis)
+        when {
+            selection.error != null -> Text(selection.error, color = MaterialTheme.colorScheme.error)
+            info == null -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+                Text("Checking the file")
+            }
+            else -> {
+                val facts = listOfNotNull(
+                    info.video?.let(::describe), formatTime((info.duration * 1000).toLong()), formatSize(selection.video.size),
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(facts.joinToString(" · "), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    selection.plan?.let { HowItPlays(it, selection.video, state, null, actions) }
+                }
+                TrackPickers(info, selection.tracks, actions.changeSelection, actions.pickSubtitles)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val where = if (device == null) "Choose a TV and play" else "Play on $device"
+                    if (selection.resumeAtMs > 0) {
+                        Button({ actions.play(false) }, Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
+                            Text("Resume at ${formatTime(selection.resumeAtMs)}")
+                        }
+                        OutlinedButton({ actions.play(true) }, Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
+                            Text("Play from the start")
+                        }
+                    } else {
+                        Button({ actions.play(true) }, Modifier.fillMaxWidth().heightIn(min = 52.dp)) { Text(where) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrackPickers(
+    info: MediaInfo, tracks: Tracks, onChange: (Tracks) -> Unit, pickFile: ((Subtitles.External) -> Unit) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (info.audio.size > 1) {
+            Picker(
+                "Sound", tracks.audio?.let { label(it, info.audio.indexOf(it)) } ?: "None",
+                info.audio.mapIndexed { i, track -> label(track, i) to { onChange(tracks.copy(audio = track)) } },
+            )
+        }
+        val choices = buildList {
+            add("Off" to { onChange(tracks.copy(subtitles = Subtitles.Off)) })
+            info.subtitles.forEachIndexed { i, track ->
+                add(label(track, i) to { onChange(tracks.copy(subtitles = Subtitles.Embedded(track))) })
+            }
+            add("Choose a subtitle file" to { pickFile { onChange(tracks.copy(subtitles = it)) } })
+        }
+        Picker("Subtitles", label(tracks.subtitles, info.subtitles), choices)
+    }
+}
+
+@Composable
+private fun Picker(name: String, value: String, choices: List<Pair<String, () -> Unit>>) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        Row(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                .background(MaterialTheme.colorScheme.secondaryContainer)
+                .clickable { open = true }.heightIn(min = 52.dp).padding(16.dp, 8.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(name, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                value, Modifier.weight(1f), textAlign = TextAlign.End, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+            )
+            Icon(painterResource(R.drawable.ic_down), null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        DropdownMenu(open, { open = false }, Modifier.widthIn(min = 240.dp)) {
+            choices.forEach { (label, action) ->
+                DropdownMenuItem(text = { Text(label) }, onClick = { open = false; action() })
+            }
+        }
+    }
+}
+
+@Composable
+private fun MiniPlayer(now: NowPlaying, device: String?, actions: TorrentCastActions, onOpen: () -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
+        Column(Modifier.clickable(onClick = onOpen).navigationBarsPadding()) {
+            if (now.durationMs > 0) {
+                LinearProgressIndicator({ now.positionMs.toFloat() / now.durationMs }, Modifier.fillMaxWidth().height(3.dp), gapSize = 0.dp, drawStopIndicator = {})
+            }
+            Row(Modifier.padding(16.dp, 8.dp, 4.dp, 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(now.video.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        status(now, device), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (now.phase == Phase.PLAYING || now.phase == Phase.PAUSED) PlayPause(now.phase, actions.togglePause)
+                IconButton(actions.stop) { Icon(painterResource(R.drawable.ic_close), "Stop") }
+            }
+        }
+    }
+}
+
+private fun status(now: NowPlaying, device: String?): String = if (now.message.isNotEmpty()) now.message else when (now.phase) {
+    Phase.PREPARING, Phase.FAILED -> ""
+    Phase.BUFFERING -> "Loading on ${device ?: "TV"}"
+    Phase.PLAYING -> "Playing on ${device ?: "TV"}"
+    Phase.PAUSED -> "Paused on ${device ?: "TV"}"
+}
+
+@Composable
+private fun PlayPause(phase: Phase, onClick: () -> Unit) = IconButton(onClick) {
+    val paused = phase == Phase.PAUSED
+    Icon(painterResource(if (paused) R.drawable.ic_play else R.drawable.ic_pause), if (paused) "Play" else "Pause")
+}
+
+@Composable
+fun PlayerPage(now: NowPlaying, state: PlayerState, actions: TorrentCastActions, onClose: () -> Unit) {
+    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        Column(
+            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(20.dp),
+        ) {
+            Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
+                IconButton(onClose) { Icon(painterResource(R.drawable.ic_down), "Back to videos") }
+                TextButton(actions.stop) { Text("Stop") }
+            }
+            Thumbnail(now.video, Modifier.fillMaxWidth().aspectRatio(16f / 9))
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(now.video.title, style = MaterialTheme.typography.titleLarge, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                Text(
+                    status(now, state.device),
+                    color = if (now.phase == Phase.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            if (now.phase == Phase.FAILED) {
+                Button(actions.retry, Modifier.fillMaxWidth().heightIn(min = 52.dp)) { Text("Try again") }
+                return@Column
+            }
+            if (now.phase == Phase.PREPARING) LinearProgressIndicator(Modifier.fillMaxWidth())
+
+            val ready = now.phase != Phase.PREPARING
+            SeekBar(now, ready, actions.seekTo)
+            Row(Modifier.fillMaxWidth(), Arrangement.SpaceEvenly, Alignment.CenterVertically) {
+                TextButton({ actions.seekTo(now.positionMs - 10_000) }, enabled = ready) {
+                    Text("−10 s", Modifier.semantics { contentDescription = "Back 10 seconds" }, style = MaterialTheme.typography.titleMedium)
+                }
+                FilledIconButton(actions.togglePause, Modifier.size(72.dp), enabled = now.phase == Phase.PLAYING || now.phase == Phase.PAUSED) {
+                    if (now.phase == Phase.PLAYING || now.phase == Phase.PAUSED) {
+                        val paused = now.phase == Phase.PAUSED
+                        Icon(
+                            painterResource(if (paused) R.drawable.ic_play else R.drawable.ic_pause),
+                            if (paused) "Play" else "Pause", Modifier.size(36.dp),
+                        )
+                    } else {
+                        CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 3.dp)
+                    }
+                }
+                TextButton({ actions.seekTo(now.positionMs + 30_000) }, enabled = ready) {
+                    Text("+30 s", Modifier.semantics { contentDescription = "Forward 30 seconds" }, style = MaterialTheme.typography.titleMedium)
+                }
+            }
+            if (state.device != null) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Icon(painterResource(R.drawable.ic_volume), null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Slider(state.volume, actions.setVolume, Modifier.weight(1f).semantics { contentDescription = "TV volume" })
+                }
+            }
+            now.info?.let { TrackPickers(it, now.tracks, actions.changeTracks, actions.pickSubtitles) }
+            now.plan?.let { plan ->
+                Column {
+                    HowItPlays(plan, now.video, state, now, actions)
+                    if (plan.mode != Mode.CONVERT && ready) {
+                        TextButton(actions.convertInstead, contentPadding = PaddingValues(0.dp)) {
+                            Text("Picture or sound not right? Convert it")
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+    }
+}
+
+/** One line on how the video gets to the TV, which opens the full story when tapped, and a way to change it. */
+@Composable
+private fun HowItPlays(plan: Plan, video: Video, state: PlayerState, now: NowPlaying?, actions: TorrentCastActions) {
+    var open by rememberSaveable { mutableStateOf(false) }
+    var settingsOpen by rememberSaveable { mutableStateOf(false) }
+    val quiet = MaterialTheme.colorScheme.onSurfaceVariant
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.weight(1f).clip(RoundedCornerShape(8.dp))
+                .clickable(onClickLabel = "Show details") { open = true }.heightIn(min = 48.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(explain(plan.mode), Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = quiet)
+            Icon(painterResource(R.drawable.ic_info), "Details", Modifier.size(20.dp), tint = quiet)
+        }
+        IconButton({ settingsOpen = true }) {
+            Icon(
+                painterResource(R.drawable.ic_tune), "Stream settings", Modifier.size(20.dp),
+                tint = if (plan.settings.isAutomatic) quiet else MaterialTheme.colorScheme.primary,
+            )
+        }
+    }
+    if (settingsOpen) StreamSettingsDialog(
+        plan, onApply = if (now == null) actions.changeSelectionSettings else actions.changeSettings, playing = now != null,
+    ) { settingsOpen = false }
+    if (open) DetailsDialog(plan, video, state, now, actions) { open = false }
+}
+
+@Composable
+private fun SeekBar(now: NowPlaying, enabled: Boolean, onSeek: (Long) -> Unit) {
+    // While a finger is down, follow the finger rather than the TV.
+    var dragging by remember { mutableStateOf(false) }
+    var dragged by remember { mutableFloatStateOf(0f) }
+    val length = now.durationMs.coerceAtLeast(1).toFloat()
+    val position = if (dragging) dragged else (now.positionMs / length).coerceIn(0f, 1f)
+    Column {
+        Slider(
+            value = position,
+            onValueChange = { dragging = true; dragged = it },
+            onValueChangeFinished = { onSeek((dragged * length).toLong()); dragging = false },
+            enabled = enabled,
+            modifier = Modifier.semantics { contentDescription = "Position" },
+        )
+        Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
+            Text(formatTime((position * length).toLong()), style = MaterialTheme.typography.bodyMedium)
+            Text(formatTime(now.durationMs), style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+}

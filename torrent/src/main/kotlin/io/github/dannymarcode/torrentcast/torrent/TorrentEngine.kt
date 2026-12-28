@@ -1,0 +1,421 @@
+package io.github.dannymarcode.torrentcast.torrent
+
+import io.github.dannymarcode.torrentcast.core.ActivityLog
+import io.github.dannymarcode.torrentcast.core.MediaException
+import org.libtorrent4j.AddTorrentParams
+import org.libtorrent4j.AlertListener
+import org.libtorrent4j.Priority
+import org.libtorrent4j.SessionManager
+import org.libtorrent4j.SessionParams
+import org.libtorrent4j.SettingsPack
+import org.libtorrent4j.TorrentFlags
+import org.libtorrent4j.TorrentHandle
+import org.libtorrent4j.Vectors
+import org.libtorrent4j.alerts.Alert
+import org.libtorrent4j.alerts.AlertType
+import org.libtorrent4j.alerts.FileErrorAlert
+import org.libtorrent4j.alerts.PieceFinishedAlert
+import org.libtorrent4j.alerts.ReadPieceAlert
+import org.libtorrent4j.alerts.SaveResumeDataAlert
+import org.libtorrent4j.alerts.TorrentAlert
+import org.libtorrent4j.alerts.TorrentErrorAlert
+import org.libtorrent4j.swig.add_torrent_params
+import org.libtorrent4j.swig.byte_vector
+import org.libtorrent4j.swig.error_code
+import org.libtorrent4j.swig.libtorrent
+import java.io.Closeable
+import java.io.File
+import java.io.IOException
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import kotlin.math.max
+
+/** A file listed in a torrent. */
+data class TorrentFile(val index: Int, val path: String, val size: Long) {
+    val name: String get() = path.substringAfterLast('/')
+    val isVideo: Boolean get() = extension in VIDEOS
+    val isSubtitle: Boolean get() = extension in SUBTITLES
+    private val extension get() = name.substringAfterLast('.', "").lowercase()
+
+    private companion object {
+        val VIDEOS = setOf(
+            "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "mts", "mpg", "mpeg", "wmv", "flv", "ogv", "divx", "vob", "3gp",
+        )
+        val SUBTITLES = setOf("srt", "ass", "ssa", "vtt")
+    }
+}
+
+/** How a download is going. [rate] is in bytes a second. */
+data class Figures(val peers: Int, val rate: Long)
+
+/** A torrent with something of it on the phone. */
+data class SavedTorrent(val id: String, val name: String, val bytes: Long)
+
+/**
+ * The torrent client. Only what has been opened is active: closing a torrent stops it completely,
+ * and the client itself shuts down a minute after the last one.
+ *
+ * Each torrent gets a folder of its own inside [folder], so deleting one is deleting its folder.
+ * Everything here can take a while and belongs off the main thread, unless it says otherwise.
+ */
+class TorrentEngine(
+    private val folder: File,
+    private val log: ActivityLog = ActivityLog(),
+    /** For tests, which keep to this machine. */
+    private val adjustSettings: (SettingsPack) -> Unit = {},
+    /** Files are given their full length at the start, so how much of one is really there needs asking the system. */
+    private val spaceUsed: (File) -> Long = File::length,
+) : Closeable {
+    private val session = SessionManager()
+    private val open = ConcurrentHashMap<String, Torrent>()
+    private val timer = Executors.newSingleThreadScheduledExecutor { Thread(it, "torrents").apply { isDaemon = true } }
+    private var shutdown: ScheduledFuture<*>? = null
+    private val stateFile = File(folder, "client.state")
+    private var mayDownload = true
+
+    init {
+        folder.mkdirs()
+        // Left over from being closed at a bad moment.
+        folder.listFiles().orEmpty().filter { it.isDirectory && !File(it, PROGRESS).exists() }.forEach { it.deleteRecursively() }
+        session.addListener(object : AlertListener {
+            override fun types() = LISTENING_FOR
+            override fun alert(alert: Alert<*>) {
+                val handle = (alert as? TorrentAlert<*>)?.handle() ?: return
+                open.values.firstOrNull { it.handle == handle }?.heard(alert)
+            }
+        })
+    }
+
+    /** Opens a magnet link, carrying on from what is already on the phone. */
+    fun openLink(link: String): Torrent = add(
+        try {
+            AddTorrentParams.parseMagnetUri(link)
+        } catch (e: IllegalArgumentException) {
+            throw MediaException("That magnet link isn't valid. It may have been cut off when it was copied.", e)
+        },
+        Links.name(link),
+    )
+
+    /** Opens the contents of a .torrent file. */
+    fun openFile(contents: ByteArray): Torrent {
+        val error = error_code()
+        val params = add_torrent_params.load_torrent_buffer(Vectors.bytes2byte_vector(contents), error)
+        if (error.value() != 0) throw MediaException("That torrent file couldn't be read. It may be damaged.", Exception(error.message()))
+        return add(AddTorrentParams(params), null)
+    }
+
+    /** Opens one that was used before. */
+    @Synchronized fun openSaved(id: String): Torrent {
+        open[id]?.let { return it }
+        val params = readProgress(id) ?: throw MediaException("That torrent isn't on your phone any more.")
+        return add(params, null)
+    }
+
+    /** Whether to use the network at all. Reading what has already arrived goes on working. */
+    @Synchronized fun allowDownloading(allowed: Boolean) {
+        if (allowed == mayDownload) return
+        mayDownload = allowed
+        log.add(if (allowed) "torrents may download" else "torrents paused, not on Wi-Fi")
+        open.values.forEach { it.setPaused(!allowed) }
+    }
+
+    @Synchronized private fun add(asked: AddTorrentParams, name: String?): Torrent {
+        // A magnet link for a torrent of both kinds only has the older kind of hash, so prefer that.
+        val hashes = asked.infoHashes
+        val id = (if (hashes.hasV1()) hashes.v1 else hashes.best).toHex()
+        open[id]?.let { return it }
+        start()
+
+        val home = File(folder, id)
+        val params = readProgress(id)?.also { saved ->
+            // The new link may know of more places to look.
+            saved.trackers = (saved.trackers + asked.trackers).distinct()
+            saved.peers(saved.peers() + asked.peers())
+        } ?: asked
+        params.savePath = File(home, "data").apply { mkdirs() }.path
+        // Nothing is downloaded until a file has been chosen.
+        params.torrentInfo?.let { params.filePriorities(Priority.array(Priority.IGNORE, it.numFiles())) }
+        params.swig().set_piece_priorities(byte_vector())
+        params.flags = params.flags
+            .or_(TorrentFlags.DEFAULT_DONT_DOWNLOAD).or_(TorrentFlags.SEQUENTIAL_DOWNLOAD)
+            .and_(TorrentFlags.AUTO_MANAGED.inv())
+            .let { if (mayDownload) it.and_(TorrentFlags.PAUSED.inv()) else it.or_(TorrentFlags.PAUSED) }
+
+        val error = error_code()
+        val handle = session.swig().add_torrent(params.swig(), error)
+        if (error.value() != 0) throw MediaException("That torrent couldn't be opened.", Exception(error.message()))
+        log.add("opened torrent $id")
+        val known = File(home, NAME).takeIf { it.exists() }?.readText()
+        return Torrent(id, home, TorrentHandle(handle), known ?: name ?: "Torrent").also {
+            open[id] = it
+            it.lookForFiles()
+        }
+    }
+
+    private fun readProgress(id: String): AddTorrentParams? {
+        val saved = File(File(folder, id), PROGRESS).takeIf { it.exists() } ?: return null
+        val error = error_code()
+        val params = libtorrent.read_resume_data_ex(Vectors.bytes2byte_vector(saved.readBytes()), error)
+        return if (error.value() == 0) AddTorrentParams(params) else null
+    }
+
+    private fun start() {
+        shutdown?.cancel(false)
+        if (session.isRunning) return
+        // Remembers who it met last time, which finds others much sooner than starting from nothing.
+        val params = stateFile.takeIf { it.exists() }?.let { runCatching { SessionParams(it.readBytes()) }.getOrNull() } ?: SessionParams()
+        params.settings = params.settings.apply {
+            connectionsLimit(150)
+            // Enough to be a good neighbour without getting in the way of the TV.
+            uploadRateLimit(500 * 1024)
+            stopTrackerTimeout(1)
+            adjustSettings(this)
+        }
+        session.start(params)
+        log.add("torrent client started")
+    }
+
+    /** Stops every torrent except those in [ids]. */
+    fun keepOnly(ids: Set<String>) = open.keys.filter { it !in ids }.forEach(::close)
+
+    @Synchronized fun close(id: String) {
+        val torrent = open[id] ?: return
+        torrent.finish()
+        open.remove(id)
+        session.remove(torrent.handle)
+        log.add("closed torrent $id")
+        if (open.isEmpty()) {
+            shutdown?.cancel(false)
+            shutdown = timer.schedule(::stop, 60, TimeUnit.SECONDS)
+        }
+    }
+
+    @Synchronized private fun stop() {
+        if (open.isNotEmpty() || !session.isRunning) return
+        runCatching { stateFile.writeBytes(session.saveState()) }
+        session.stop()
+        log.add("torrent client stopped")
+    }
+
+    fun saved(): List<SavedTorrent> = folder.listFiles().orEmpty()
+        .filter { File(it, PROGRESS).exists() }
+        .sortedByDescending { File(it, NAME).lastModified() }
+        .map { home ->
+            val name = runCatching { File(home, NAME).readText() }.getOrDefault("Torrent")
+            SavedTorrent(home.name, name, File(home, "data").walk().filter { it.isFile }.sumOf(spaceUsed))
+        }
+
+    fun delete(id: String) {
+        close(id)
+        // The client may still be putting its last few pieces away.
+        Thread.sleep(300)
+        File(folder, id).deleteRecursively()
+    }
+
+    override fun close() {
+        open.keys.toList().forEach(::close)
+        shutdown?.cancel(false)
+        stop()
+        timer.shutdownNow()
+    }
+
+    inner class Torrent internal constructor(val id: String, private val home: File, internal val handle: TorrentHandle, name: String) : Pieces {
+        @Volatile var name: String = name
+            private set
+
+        /** Null until they are known, which for a magnet link means finding someone who has them. */
+        @Volatile var files: List<TorrentFile>? = null
+            private set
+
+        /** Something that stops it for good, such as a full phone. */
+        @Volatile var problem: String? = null
+            private set
+
+        @Volatile override var pieceLength = 0
+            private set
+
+        private var offsets = emptyList<Long>()
+        private val streamer by lazy { Streamer(this) }
+        private val streams = mutableMapOf<Int, Streamer.StreamedFile>()
+        private val reading = ConcurrentHashMap<Int, CompletableFuture<ByteArray>>()
+        private val hurried = mutableSetOf<Int>()
+
+        /**
+         * Held for every call on [handle], which must not be used once the torrent has [ended]. Taken last: holding
+         * it, nothing here waits for the streamer or for this object.
+         */
+        private val gate = Any()
+        @Volatile private var ended = false
+        private var savedAt = System.nanoTime()
+        @Volatile private var saving: CountDownLatch? = null
+
+        internal fun lookForFiles() = synchronized(this) {
+            if (files != null || ended) return@synchronized
+            val info = handle.torrentFile()?.takeIf { it.isValid } ?: return@synchronized
+            val listed = info.files()
+            pieceLength = info.pieceLength()
+            offsets = (0 until info.numFiles()).map(listed::fileOffset)
+            name = info.name()
+            home.mkdirs()
+            File(home, NAME).writeText(name)
+            files = (0 until info.numFiles()).filterNot(listed::padFileAt).map { TorrentFile(it, listed.filePath(it), listed.fileSize(it)) }
+            save()
+        }
+
+        /**
+         * Starts downloading [file] and lets it be read meanwhile. The [main] one is downloaded in
+         * order from wherever it is being watched.
+         */
+        fun stream(file: TorrentFile, main: Boolean = true): Streamer.StreamedFile {
+            waitUntilChecked()
+            return synchronized(this) {
+                streams.getOrPut(file.index) {
+                    val chosen = streams.keys + file.index
+                    val first = streams.isEmpty()
+                    val already = synchronized(gate) {
+                        if (ended) throw MediaException("That torrent was closed.")
+                        handle.prioritizeFiles(Array(offsets.size) { if (it in chosen) Priority.DEFAULT else Priority.IGNORE })
+                        if (first) whatIsHere() else emptyList()
+                    }
+                    if (first) streamer.arrived(already)
+                    streamer.file(offsets[file.index], file.size, main)
+                }
+            }
+        }
+
+        /** After opening, the client looks at what is already on the phone. */
+        private fun waitUntilChecked() {
+            while (true) {
+                val state = synchronized(gate) { if (ended) null else handle.status(true).state() }
+                    ?: throw MediaException("That torrent was closed.")
+                if (state in BUSY) Thread.sleep(100) else return
+            }
+        }
+
+        private fun whatIsHere(): List<Int> {
+            val status = handle.status(TorrentHandle.QUERY_PIECES)
+            val count = handle.torrentFile().numPieces()
+            if (status.isSeeding) return (0 until count).toList()
+            val pieces = status.pieces()
+            return (0 until minOf(count, pieces.size())).filter(pieces::getBit)
+        }
+
+        fun figures(): Figures = synchronized(gate) {
+            if (ended) return@synchronized Figures(0, 0)
+            val status = handle.status(true)
+            Figures(status.numPeers(), status.downloadPayloadRate().toLong())
+        }
+
+        internal fun setPaused(paused: Boolean) = synchronized(gate) {
+            if (!ended) if (paused) handle.pause() else handle.resume()
+        }
+
+        // ---- For the streamer ----
+
+        override fun fetch(soonest: List<Int>, onwards: IntRange) = synchronized(gate) {
+            if (ended) return@synchronized
+            (hurried - soonest.toSet()).forEach(handle::resetPieceDeadline)
+            hurried.clear()
+            hurried += soonest
+            soonest.forEachIndexed { i, piece -> handle.setPieceDeadline(piece, i * max(200, pieceLength / 2600)) }
+            if (!onwards.isEmpty()) handle.setSequentialRange(onwards.first, onwards.last)
+        }
+
+        override fun hasArrived(piece: Int): Boolean = synchronized(gate) { !ended && handle.havePiece(piece) }
+
+        override fun read(piece: Int): ByteArray {
+            var trouble: Throwable? = null
+            repeat(4) {
+                val answer = CompletableFuture<ByteArray>()
+                synchronized(gate) {
+                    if (ended) throw IOException("the torrent was closed")
+                    reading[piece] = answer
+                    handle.readPiece(piece)
+                }
+                runCatching { answer.get(15, TimeUnit.SECONDS) }.onSuccess { return it }.onFailure { trouble = it }
+                Thread.sleep(200)
+            }
+            throw IOException("piece $piece couldn't be read back", trouble)
+        }
+
+        // ---- What the client tells us. This is its own thread and must not be held up. ----
+
+        internal fun heard(alert: Alert<*>) {
+            when (alert) {
+                is PieceFinishedAlert -> {
+                    if (pieceLength > 0) streamer.arrived(alert.pieceIndex())
+                    if (System.nanoTime() - savedAt > SAVE_EVERY_NANOS) save()
+                }
+                is ReadPieceAlert -> {
+                    val waiting = reading.remove(alert.piece()) ?: return
+                    if (alert.error().isError || alert.size() <= 0) {
+                        waiting.completeExceptionally(IOException(alert.error().message))
+                    } else {
+                        // The memory is only valid until this returns.
+                        waiting.complete(ByteArray(alert.size()).also { PieceMemory.copy(alert.bufferPtr(), it) })
+                    }
+                }
+                is SaveResumeDataAlert -> {
+                    runCatching {
+                        val partial = File(home, "$PROGRESS.part")
+                        partial.writeBytes(AddTorrentParams.writeResumeDataBuf(alert.params()))
+                        partial.renameTo(File(home, PROGRESS))
+                    }.onFailure { log.add("couldn't save torrent progress: $it") }
+                    saving?.countDown()
+                }
+                is FileErrorAlert -> failed(alert.error().message)
+                is TorrentErrorAlert -> failed(alert.error().message)
+                else -> when (alert.type()) {
+                    AlertType.METADATA_RECEIVED -> lookForFiles()
+                    AlertType.SAVE_RESUME_DATA_FAILED -> saving?.countDown()
+                    else -> Unit
+                }
+            }
+        }
+
+        private fun failed(reason: String) {
+            log.add("torrent stopped: $reason")
+            val full = home.usableSpace < 20_000_000
+            problem = if (full) "Your phone is full. Delete something and try again." else "The download stopped: $reason"
+            streamer.fail(problem!!)
+        }
+
+        /** Remembers what has arrived, so that it doesn't need checking or downloading again. */
+        private fun save() = synchronized(gate) {
+            if (ended || files == null) return@synchronized
+            savedAt = System.nanoTime()
+            handle.saveResumeData(TorrentHandle.SAVE_INFO_DICT)
+        }
+
+        internal fun finish() {
+            val done = CountDownLatch(1)
+            if (files == null) done.countDown() else saving = done
+            streamer.fail("the torrent was closed")
+            synchronized(gate) { handle.pause() }
+            save()
+            done.await(5, TimeUnit.SECONDS)
+            synchronized(gate) { ended = true }
+            reading.values.forEach { it.completeExceptionally(IOException("the torrent was closed")) }
+            // Opened but never found out what it is, so there's nothing to come back to.
+            if (files == null) home.deleteRecursively()
+        }
+    }
+
+    private companion object {
+        const val PROGRESS = "progress"
+        const val NAME = "name"
+        const val SAVE_EVERY_NANOS = 20_000_000_000L
+        val BUSY = setOf(
+            org.libtorrent4j.TorrentStatus.State.CHECKING_FILES, org.libtorrent4j.TorrentStatus.State.CHECKING_RESUME_DATA,
+        )
+        val LISTENING_FOR = intArrayOf(
+            AlertType.METADATA_RECEIVED.swig(), AlertType.PIECE_FINISHED.swig(), AlertType.READ_PIECE.swig(),
+            AlertType.SAVE_RESUME_DATA.swig(), AlertType.SAVE_RESUME_DATA_FAILED.swig(),
+            AlertType.FILE_ERROR.swig(), AlertType.TORRENT_ERROR.swig(),
+        )
+    }
+}

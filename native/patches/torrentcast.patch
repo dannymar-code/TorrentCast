@@ -1,0 +1,275 @@
+diff --git a/fftools/ffmpeg.c b/fftools/ffmpeg.c
+index 99668ad..4a5fc25 100644
+--- a/fftools/ffmpeg.c
++++ b/fftools/ffmpeg.c
+@@ -234,7 +234,11 @@ void term_init(void)
+ #endif
+ 
+     SIGNAL(SIGINT , sigterm_handler); /* Interrupt (ANSI).    */
++#ifndef __ANDROID__
++    /* TorrentCast: Android can only ask a program to stop, never force it. Take that as final, rather
++     * than finishing off work nobody wants while the next conversion is already starting. */
+     SIGNAL(SIGTERM, sigterm_handler); /* Termination (ANSI).  */
++#endif
+ #ifdef SIGXCPU
+     SIGNAL(SIGXCPU, sigterm_handler);
+ #endif
+@@ -944,6 +948,33 @@ static int64_t getmaxrss(void)
+ #endif
+ }
+ 
++#ifdef __ANDROID__
++#include <dlfcn.h>
++
++/*
++ * TorrentCast: MediaCodec sends its results over binder. Apps have threads listening for that,
++ * but a plain program like this one has to start them itself. Newer Android versions
++ * hang without it. The functions are missing before Android 10, which doesn't need them.
++ */
++static void start_binder_threads(int argc, char **argv)
++{
++    int needed = 0;
++    for (int i = 1; i < argc; i++)
++        needed |= !!strstr(argv[i], "mediacodec");
++    if (needed) {
++        void *lib = dlopen("libbinder_ndk.so", RTLD_NOW);
++        if (lib) {
++            _Bool (*set_max)(uint32_t) = (_Bool (*)(uint32_t)) dlsym(lib, "ABinderProcess_setThreadPoolMaxThreadCount");
++            void (*start)(void) = (void (*)(void)) dlsym(lib, "ABinderProcess_startThreadPool");
++            if (set_max && start) {
++                set_max(3);
++                start();
++            }
++        }
++    }
++}
++#endif
++
+ int main(int argc, char **argv)
+ {
+     Scheduler *sch = NULL;
+@@ -953,6 +984,10 @@ int main(int argc, char **argv)
+ 
+     init_dynload();
+ 
++#ifdef __ANDROID__
++    start_binder_threads(argc, argv);
++#endif
++
+     setvbuf(stderr,NULL,_IONBF,0); /* win32 runtime needs this */
+ 
+     av_log_set_flags(AV_LOG_SKIP_REPEATED);
+diff --git a/libavcodec/mediacodecenc.c b/libavcodec/mediacodecenc.c
+index e76ea81..0d46911 100644
+--- a/libavcodec/mediacodecenc.c
++++ b/libavcodec/mediacodecenc.c
+@@ -76,6 +76,13 @@ typedef struct MediaCodecEncContext {
+     int level;
+     int pts_as_dts;
+     int extract_extradata;
++
++    /* TorrentCast: exact keyframes, see restart_encoder(). */
++    int restart_on_forced;
++    int restarting;
++    int frames_sent;
++    int eos_seen;
++    FFAMediaFormat *format;
+ } MediaCodecEncContext;
+ 
+ enum {
+@@ -143,7 +150,9 @@ static int mediacodec_init_bsf(AVCodecContext *avctx)
+     if (avctx->pix_fmt == AV_PIX_FMT_MEDIACODEC)
+         return 0;
+ 
+-    s->extract_extradata = (avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) &&
++    /* TorrentCast: every restart puts the headers in the stream, so there's no need for a trial run to get them. */
++    s->extract_extradata = !s->restart_on_forced &&
++                           (avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) &&
+                            extract_extradata_support(avctx);
+     if (!crop_right && !crop_bottom && !s->extract_extradata)
+         return 0;
+@@ -357,6 +366,19 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
+ 
+     ret = ff_AMediaCodec_getConfigureFlagEncode(s->codec);
+     ret = ff_AMediaCodec_configure(s->codec, format, s->window, NULL, ret);
++    if (ret && s->restart_on_forced && avctx->codec_id == AV_CODEC_ID_H264) {
++        /* TorrentCast: every encoder has to support baseline. Start over, as a failed codec can't be reused. */
++        av_log(avctx, AV_LOG_WARNING, "Trying again with the baseline profile\n");
++        ff_AMediaCodec_delete(s->codec);
++        s->codec = ff_AMediaCodec_createEncoderByType(codec_mime, s->use_ndk_codec);
++        if (!s->codec) {
++            ret = AVERROR_EXTERNAL;
++            goto bailout;
++        }
++        ff_AMediaFormat_setInt32(format, "profile", 1);
++        ret = ff_AMediaCodec_getConfigureFlagEncode(s->codec);
++        ret = ff_AMediaCodec_configure(s->codec, format, s->window, NULL, ret);
++    }
+     if (ret) {
+         av_log(avctx, AV_LOG_ERROR, "MediaCodec configure failed, %s\n", av_err2str(ret));
+         if (avctx->pix_fmt == AV_PIX_FMT_YUV420P)
+@@ -385,6 +407,11 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
+ 
+     ret = mediacodec_generate_extradata(avctx);
+ 
++    if (s->restart_on_forced) {
++        s->format = format;
++        format = NULL;
++    }
++
+ bailout:
+     if (format)
+         ff_AMediaFormat_delete(format);
+@@ -401,7 +428,12 @@ static int mediacodec_receive(AVCodecContext *avctx, AVPacket *pkt)
+     int ret;
+     int extradata_size = 0;
+     int64_t timeout_us = s->eof_sent ? OUTPUT_DEQUEUE_TIMEOUT_US : 0;
+-    ssize_t index = ff_AMediaCodec_dequeueOutputBuffer(codec, &out_info, timeout_us);
++    ssize_t index;
++
++    if (s->eos_seen)
++        return AVERROR_EOF;
++
++    index = ff_AMediaCodec_dequeueOutputBuffer(codec, &out_info, timeout_us);
+ 
+     if (ff_AMediaCodec_infoTryAgainLater(codec, index))
+         return AVERROR(EAGAIN);
+@@ -419,8 +451,12 @@ static int mediacodec_receive(AVCodecContext *avctx, AVPacket *pkt)
+     if (index < 0)
+         return AVERROR_EXTERNAL;
+ 
+-    if (out_info.flags & ff_AMediaCodec_getBufferFlagEndOfStream(codec))
+-        return AVERROR_EOF;
++    if (out_info.flags & ff_AMediaCodec_getBufferFlagEndOfStream(codec)) {
++        /* TorrentCast: some encoders put the last frame in the same buffer as the end marker. */
++        if (!s->restart_on_forced || out_info.size <= 0)
++            return AVERROR_EOF;
++        s->eos_seen = 1;
++    }
+ 
+     out_buf = ff_AMediaCodec_getOutputBuffer(codec, index, &out_size);
+     if (!out_buf) {
+@@ -542,6 +578,38 @@ static int mediacodec_send(AVCodecContext *avctx,
+     return 0;
+ }
+ 
++/*
++ * TorrentCast: a sync frame request takes effect "soon", which differs between chips.
++ * Segments have to begin with a keyframe on an exact frame, and a new encoder
++ * always begins with one, so finish this one and start another. It isn't reused,
++ * because the end marker can turn up again after a flush.
++ */
++static int restart_encoder(AVCodecContext *avctx)
++{
++    MediaCodecEncContext *s = avctx->priv_data;
++    int ret;
++
++    ff_AMediaCodec_stop(s->codec);
++    ff_AMediaCodec_delete(s->codec);
++    s->codec = ff_AMediaCodec_createEncoderByType("video/avc", s->use_ndk_codec);
++    if (!s->codec)
++        return AVERROR_EXTERNAL;
++    ret = ff_AMediaCodec_configure(s->codec, s->format, NULL, NULL,
++                                   ff_AMediaCodec_getConfigureFlagEncode(s->codec));
++    if (!ret)
++        ret = ff_AMediaCodec_start(s->codec);
++    if (ret) {
++        av_log(avctx, AV_LOG_ERROR, "MediaCodec failed to restart\n");
++        return AVERROR_EXTERNAL;
++    }
++    s->restarting = 0;
++    s->eof_sent = 0;
++    s->eos_seen = 0;
++    s->frames_sent = 0;
++    s->extradata_size = 0;
++    return 0;
++}
++
+ static int mediacodec_encode(AVCodecContext *avctx, AVPacket *pkt)
+ {
+     MediaCodecEncContext *s = avctx->priv_data;
+@@ -561,6 +629,12 @@ static int mediacodec_encode(AVCodecContext *avctx, AVPacket *pkt)
+         }
+ 
+         ret = mediacodec_receive(avctx, pkt);
++        if (s->restarting && ret == AVERROR_EOF) {
++            ret = restart_encoder(avctx);
++            if (ret < 0)
++                return ret;
++            ret = AVERROR(EAGAIN);
++        }
+         if (s->bsf) {
+             if (!ret || ret == AVERROR_EOF)
+                 ret = av_bsf_send_packet(s->bsf, pkt);
+@@ -572,15 +646,32 @@ static int mediacodec_encode(AVCodecContext *avctx, AVPacket *pkt)
+         if (ret < 0 && ret != AVERROR(EAGAIN))
+             return ret;
+ 
++        if (s->restarting)
++            continue;
++
+         if (!s->frame->buf[0]) {
+             ret = ff_encode_get_frame(avctx, s->frame);
+             if (ret && ret != AVERROR_EOF)
+                 return ret;
+         }
+ 
++        if (s->restart_on_forced && s->frame->buf[0] && s->frames_sent &&
++            s->frame->pict_type == AV_PICTURE_TYPE_I) {
++            /* Holds on to the frame until the encoder has finished with the ones before it. */
++            ret = mediacodec_send(avctx, NULL);
++            if (!ret)
++                s->restarting = 1;
++            else if (ret != AVERROR(EAGAIN))
++                return ret;
++            continue;
++        }
++
+         ret = mediacodec_send(avctx, s->frame->buf[0] ? s->frame : NULL);
+-        if (!ret)
++        if (!ret) {
++            if (s->frame->buf[0])
++                s->frames_sent++;
+             av_frame_unref(s->frame);
++        }
+         else if (ret != AVERROR(EAGAIN))
+             return ret;
+     }
+@@ -649,7 +740,7 @@ static int mediacodec_generate_extradata(AVCodecContext *avctx)
+     size_t side_size;
+     uint8_t *side;
+ 
+-    if (!(avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER))
++    if (!(avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) || s->restart_on_forced)
+         return 0;
+ 
+     if (!s->extract_extradata) {
+@@ -685,6 +776,7 @@ static int mediacodec_generate_extradata(AVCodecContext *avctx)
+ bailout:
+     if (s->eof_sent) {
+         s->eof_sent = 0;
++        s->eos_seen = 0;
+         ff_AMediaCodec_flush(s->codec);
+     }
+     av_bsf_flush(s->bsf);
+@@ -706,6 +798,11 @@ static av_cold int mediacodec_close(AVCodecContext *avctx)
+         s->window = NULL;
+     }
+ 
++    if (s->format) {
++        ff_AMediaFormat_delete(s->format);
++        s->format = NULL;
++    }
++
+     av_bsf_free(&s->bsf);
+     av_frame_free(&s->frame);
+ 
+@@ -751,6 +848,8 @@ static const AVCodecHWConfigInternal *const mediacodec_hw_configs[] = {
+                     0, AV_OPT_TYPE_CONST, {.i64 = BITRATE_MODE_CBR}, 0, 0, VE, .unit = "bitrate_mode" },            \
+     { "cbr_fd", "Constant bitrate mode with frame drops",                                                           \
+                     0, AV_OPT_TYPE_CONST, {.i64 = BITRATE_MODE_CBR_FD}, 0, 0, VE, .unit = "bitrate_mode" },         \
++    { "restart_on_forced", "TorrentCast: restart the encoder at every forced keyframe, making it exact",          \
++                    OFFSET(restart_on_forced), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VE },                    \
+     { "pts_as_dts", "Use PTS as DTS. It is enabled automatically if avctx max_b_frames <= 0, "              \
+                     "since most of Android devices don't output B frames by default.",                      \
+                     OFFSET(pts_as_dts), AV_OPT_TYPE_BOOL, {.i64 = -1}, -1, 1, VE },                         \
