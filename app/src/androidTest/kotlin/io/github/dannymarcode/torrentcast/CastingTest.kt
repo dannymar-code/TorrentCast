@@ -319,7 +319,8 @@ class CastingTest {
         Log.i("TorrentCastTest", "activity:\n${player.recentActivity()}")
     }
 
-    @Test fun convertsFromAMagnetLink() = share(1_500_000, "hevc_dts.mkv") { link ->
+    /** Half an hour long and shared slowly, so most of it is still missing the whole time. */
+    @Test fun playsAndJumpsWithMostOfTheFilmStillToCome() = share(1_000_000, "long_hevc.mkv") { link ->
         onMain { context.torrents.openText(link) }
         // The only video there is, so there's nothing to choose.
         waitFor("the film to be checked") { it.selection?.info != null || it.selection?.error != null }
@@ -328,6 +329,16 @@ class CastingTest {
         waitFor("the film to play") { it.now?.phase == Phase.PLAYING }
         assertNull(tv.problem)
         assertEquals(Mode.CONVERT, mode())
+        val file = player.state.value.now!!.video
+        val stream = context.torrents.source(file.uri)
+        val atStart = stream.progress
+        val begun = System.currentTimeMillis()
+        onMain { player.seekTo(1_500_000) }
+        waitFor("a jump into what isn't here yet") { tv.seeks == 1 && it.now?.phase == Phase.PLAYING }
+        assertNull(tv.problem)
+        Log.i("TorrentCastTest", "playing at %.0f%% of ${file.size / 1_000_000} MB, jumped in ${System.currentTimeMillis() - begun} ms, now %.0f%%".format(atStart * 100, stream.progress * 100))
+        assertTrue("$atStart was already here", atStart < 0.5)
+        assertTrue("${stream.progress} was here after the jump", stream.progress < 0.9)
         onMain { player.stop() }
     }
 
