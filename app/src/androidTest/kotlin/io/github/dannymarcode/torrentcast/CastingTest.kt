@@ -236,7 +236,11 @@ class CastingTest {
     /** Shares some of the test videos from inside this app, and gives the magnet link to them. Nothing leaves the phone. */
     private fun share(bytesPerSecond: Int, vararg assets: String, use: (String) -> Unit) {
         val home = File(context.cacheDir, "shared/Harbour Nights").apply { deleteRecursively(); mkdirs() }
-        for (asset in assets) instrumentation.context.assets.open(asset).use { input -> File(home, asset).outputStream().use { input.copyTo(it) } }
+        for (asset in assets) {
+            // "asset=name" shares it under another name.
+            val name = asset.substringAfter('=')
+            instrumentation.context.assets.open(asset.substringBefore('=')).use { input -> File(home, name).outputStream().use { input.copyTo(it) } }
+        }
         File(home, "h264_ac3.srt").writeText("1\n00:00:01,000 --> 00:00:04,000\nHello from beside the film\n")
         val port = ServerSocket(0).use { it.localPort }
         val seeder = SessionManager()
@@ -371,6 +375,55 @@ class CastingTest {
         onMain { player.dismissSelection() }
         onMain { player.stop() }
     }
+
+    private fun onScreen(command: String) {
+        instrumentation.uiAutomation.executeShellCommand("input $command").close()
+        Thread.sleep(1500)
+    }
+
+    @Test fun keepsTrackOfASeriesAndCarriesOnWhenTappedAway() =
+        share(700_000, "plain.mp4=Show.S01E01.mp4", "plain.mp4=Show.S01E02.mp4", "h264_ac3.mkv=Show.S01E03.mkv") { link ->
+            val torrents = context.torrents
+            onMain { torrents.openText(link) }
+            val found = waitForTorrents("the list of videos") { it.browsing?.videos != null }.browsing!!
+            assertEquals(listOf("Episode 1", "Episode 2", "Episode 3"), found.videos!!.map { found.labels[it.index] })
+            assertNull(found.next)
+
+            onMain { torrents.choose(found.videos!![0]) }
+            Thread.sleep(1500)
+            assertTrue("a sheet in front", !torrents.state.value.tucked && player.state.value.selection != null)
+            onScreen("tap 500 250")
+            assertTrue("tapping outside moves it away", torrents.state.value.tucked)
+            screenshot("series-tucked")
+            waitFor("it to carry on by itself") { it.selection?.info != null }
+            onMain { torrents.untuck() }
+            onMain { player.playSelection(fromStart = true) }
+            waitFor("the first episode to play") { it.now?.phase == Phase.PLAYING }
+            onScreen("keyevent BACK")
+            screenshot("series-playing")
+
+            onMain {
+                player.progress(tv.media!!.url, 11_500)
+                player.status(tv.media!!.url, TvStatus.FINISHED)
+            }
+            assertNull(player.state.value.now)
+            val saved = waitForTorrents("the list") { it.saved.isNotEmpty() }.saved.single()
+            val watched = torrents.state.value.watched[saved.id]!!
+            assertEquals(listOf("Episode 1", true, "Episode 2"), listOf(watched.title, watched.finished, watched.next))
+            screenshot("series-next")
+
+            onMain { torrents.openSaved(saved) }
+            val again = waitForTorrents("the episodes again") { it.browsing?.videos != null }.browsing!!
+            val (first, second, third) = again.videos!!
+            assertTrue(again.seen[first.index]!!.finished)
+            assertEquals(second.index, again.next)
+            screenshot("series-list")
+            onMain { torrents.mark(second, true) }
+            assertEquals(third.index, torrents.state.value.browsing!!.next)
+            onMain { torrents.mark(second, false) }
+            assertEquals(second.index, torrents.state.value.browsing!!.next)
+            onMain { torrents.dismiss() }
+        }
 
     @Test fun explainsWhatIsWrongWithALink() {
         onMain { context.torrents.openText("https://example.com/film") }

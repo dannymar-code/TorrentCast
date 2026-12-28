@@ -101,6 +101,9 @@ class MainActivity : AppCompatActivity() {
             dismissTorrent = torrents::dismiss,
             openSaved = torrents::openSaved,
             deleteSaved = torrents::delete,
+            markWatched = torrents::mark,
+            tuck = torrents::tuck,
+            untuck = torrents::untuck,
         )
 
         setContent {
