@@ -5,7 +5,7 @@ set -uo pipefail
 . ci/ui.sh
 VIDEO="/sdcard/Movies/long.mkv"
 adb push app/src/androidTest/assets/long_hevc.mkv "$VIDEO" > /dev/null
-adb shell content call --method scan_volume --uri content://media --arg external_primary > /dev/null
+scan_videos
 sleep 3
 failed=0
 

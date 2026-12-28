@@ -11,7 +11,7 @@ echo "--- videos appear while the app is open"
 adb shell mkdir -p /sdcard/Movies
 adb push app/src/androidTest/assets/h264_ac3.mkv "/sdcard/Movies/Harbour.Lights.2024.1080p.mkv"
 adb push app/src/androidTest/assets/hevc_dts.mkv "/sdcard/Movies/Night Train S01E02.mkv"
-adb shell content call --method scan_volume --uri content://media --arg external_primary
+scan_videos
 wait_for 'Harbour.Lights.2024.1080p' && wait_for 'Night Train S01E02' || exit 1
 show_screen
 
