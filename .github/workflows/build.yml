@@ -86,6 +86,7 @@ jobs:
           cc -O2 -Wall -fPIC -shared native/piecememory.c -o /tmp/native/libpiecememory.so -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux"
           TORRENTCAST_FFMPEG=/usr/bin/ffmpeg TORRENTCAST_PROBE=/tmp/mediaprobe TORRENTCAST_NATIVE=/tmp/native \
             gradle --no-daemon :core:test :torrent:test --continue
+          TORRENTCAST_STRESS=1 TORRENTCAST_NATIVE=/tmp/native MALLOC_PERTURB_=165 gradle --no-daemon :torrent:test --tests '*SwarmTest*' --rerun
 
   test:
     needs: native

@@ -40,6 +40,16 @@ class SwarmTest {
     private val log = ActivityLog()
     private val engines = mutableListOf<TorrentEngine>()
 
+    init {
+        // Native mistakes tend to show up only when Java tidies up at a bad moment, so CI also runs this with lots of that.
+        if (System.getenv("TORRENTCAST_STRESS") != null) kotlin.concurrent.thread(isDaemon = true) {
+            while (true) {
+                System.gc()
+                Thread.sleep(30)
+            }
+        }
+    }
+
     @Before fun nativePresent() = assumeTrue(
         "needs the torrent client's native part",
         System.getProperty("java.library.path").split(':').any { File(it, "libtorrent4j.so").exists() },
@@ -66,7 +76,7 @@ class SwarmTest {
     private fun share(bytesPerSecond: Int, pieceSize: Int = 256 * 1024): Pair<String, ByteArray> {
         val contents = TorrentBuilder().path(shared).pieceSize(pieceSize).generate().entry().bencode()
         val port = ServerSocket(0).use { it.localPort }
-        seeder.start(SessionParams(SettingsPack().also { stayHome(it, port) }))
+        seeder.start(SessionParams(SettingsPack().also { stayHome(it, port) }).apply { setPosixDiskIO() })
         val info = TorrentInfo(contents)
         seeder.download(info, shared.parentFile)
         val handle = generateSequence { Thread.sleep(50); seeder.find(info.infoHash()) }.first { it != null }

@@ -193,7 +193,7 @@ class CastingTest {
         val settings = SettingsPack().listenInterfaces("127.0.0.1:$port")
         settings.setEnableDht(false)
         settings.setEnableLsd(false)
-        seeder.start(SessionParams(settings))
+        seeder.start(SessionParams(settings).apply { setPosixDiskIO() })
         try {
             val info = TorrentInfo(TorrentBuilder().path(home).pieceSize(128 * 1024).generate().entry().bencode())
             seeder.download(info, home.parentFile)
