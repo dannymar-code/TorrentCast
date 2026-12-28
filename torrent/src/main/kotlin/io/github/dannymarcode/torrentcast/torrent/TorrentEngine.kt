@@ -172,6 +172,9 @@ class TorrentEngine(
             stopTrackerTimeout(1)
             alertQueueSize(10_000)
             setInteger(settings_pack.int_types.min_reconnect_time.swigValue(), 10)
+            // It can't read Android's list of certificates, so checking would shut out every secure tracker. They only
+            // suggest who to ask, and what arrives is always checked against the torrent itself.
+            setBoolean(settings_pack.bool_types.validate_https_trackers.swigValue(), false)
             setBoolean(settings_pack.bool_types.close_redundant_connections.swigValue(), false)
             adjustSettings(this)
         }

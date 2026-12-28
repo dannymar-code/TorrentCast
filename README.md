@@ -1,3 +1,45 @@
 # TorrentCast
 
-Play a magnet link on your Chromecast while it downloads. Being built on the `first-version` branch.
+An ad-free Android app that plays a magnet link on your Chromecast while it downloads.
+
+It is built on [Relay](https://github.com/dannymar-code/Relay), so it can also cast the videos already on your phone, in more or less any format.
+
+**[Download the latest APK](https://github.com/dannymar-code/TorrentCast/releases/latest/download/TorrentCast.apk)** (Android 9 or later)
+
+## Using it
+
+1. Copy a magnet link and tap **Paste**, tap the link in your browser, or open a `.torrent` file.
+2. Pick a video if there are several.
+3. Choose your TV. It starts once there is a short head start.
+
+What you've downloaded is listed on the first screen, where it can be played again or deleted.
+
+Only download things you have the right to.
+
+## How it works
+
+Torrents normally arrive in a jumbled order. TorrentCast asks for the beginning first, then the very end (where many files keep their index), then everything in order from wherever you are watching. A jump moves the download there too, and what was skipped is filled in later.
+
+The converter and the TV read the video through a small web server in the app. If they get to a part that hasn't arrived, they are made to wait for it.
+
+- It only downloads over Wi-Fi.
+- It downloads and shares only while a video is open or playing.
+- If the download can't keep up, it waits for more and carries on from the same place.
+
+## Known limits
+
+- Text subtitles inside a video can be chosen only once all of it has downloaded. Separate subtitle files in the torrent, or on your phone, work straight away.
+- Closing the video stops its download. To let a slow one get ahead, start it and pause.
+- HDR videos look washed out, and 4K files are scaled to 1080p, which only fast phones can do in real time.
+
+## Layout
+
+- `torrent/` is the torrent client and the logic for downloading in order. Tested against a second client on the same machine.
+- `core/` decides how to send a video, runs FFmpeg and serves the result. From Relay.
+- `app/` is the Android app and Google Cast connection.
+- `native/` builds FFmpeg and two small helpers from source.
+- `.github/workflows/build.yml` builds the APK and tests it on emulators.
+
+## Licences
+
+The APK contains FFmpeg and x264, built under the GNU GPL version 2 or later, and dav1d (BSD 2-Clause). They run as separate programs, and `native/build.sh` is the exact recipe used to build them. Torrents are handled by [libtorrent](https://libtorrent.org) (BSD 3-Clause) through [libtorrent4j](https://github.com/aldenml/libtorrent4j) (MIT).
