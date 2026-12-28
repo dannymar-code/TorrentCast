@@ -268,6 +268,22 @@ class SwarmTest {
         assertFalse(File(work, "phone/${again.id}").exists())
     }
 
+    @Test fun `opens again straight after being closed`() {
+        val original = makeFiles()
+        val (link, _) = share(bytesPerSecond = 40_000_000)
+        val engine = engine()
+        val id = engine.openLink(link).id
+        for (untilComplete in listOf(false, true, false)) {
+            val torrent = engine.openSaved(id)
+            waitFor("the list of files") { torrent.files != null }
+            val stream = torrent.stream(torrent.files!!.single { it.name == "Night Harbour.mkv" })
+            waitFor("the download to begin again", 25) { stream.readyFrom(0) > 2_000_000 }
+            if (untilComplete) waitFor("all of it") { stream.isComplete }
+            assertArrayEquals(original(original, 0, 1_000_000), stream.bytes(0, 1_000_000))
+            engine.close(id)
+        }
+    }
+
     @Test fun `pauses away from Wi-Fi and says when a link is bad`() {
         makeFiles()
         val (link, contents) = share(bytesPerSecond = 3_000_000)
