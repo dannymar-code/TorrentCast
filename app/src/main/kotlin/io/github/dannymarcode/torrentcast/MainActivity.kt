@@ -100,7 +100,19 @@ class MainActivity : AppCompatActivity() {
             chooseVideo = torrents::choose,
             dismissTorrent = torrents::dismiss,
             openSaved = torrents::openSaved,
-            deleteSaved = torrents::delete,
+            deleteSaved = {
+                saves.cancelAll(it.id)
+                torrents.delete(it)
+            },
+            keep = { video ->
+                askAboutNotificationsOnce {
+                    saves.add(video)
+                    if (player.state.value.selection?.video == video) player.dismissSelection()
+                }
+            },
+            pauseSave = saves::pause,
+            resumeSave = saves::resume,
+            cancelSave = saves::cancel,
             markWatched = torrents::mark,
             tuck = torrents::tuck,
             untuck = torrents::untuck,
@@ -109,8 +121,9 @@ class MainActivity : AppCompatActivity() {
         setContent {
             val state by player.state.collectAsStateWithLifecycle()
             val torrentsState by torrents.state.collectAsStateWithLifecycle()
+            val kept by saves.state.collectAsStateWithLifecycle()
             TorrentCastTheme {
-                TorrentCastScreen(state, torrentsState, videos, canReadVideos, actions) {
+                TorrentCastScreen(state, torrentsState, kept, videos, canReadVideos, actions) {
                     AndroidView(factory = { context ->
                         MediaRouteButton(context).also {
                             runCatching { CastButtonFactory.setUpMediaRouteButton(applicationContext, it) }
@@ -132,6 +145,9 @@ class MainActivity : AppCompatActivity() {
         super.onStart()
         contentResolver.registerContentObserver(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, libraryObserver)
         refreshLibrary()
+        // Picks up downloads that were cut off. The player has to exist first, as it says what is being watched.
+        player
+        saves.carryOn()
     }
 
     override fun onStop() {
@@ -165,7 +181,8 @@ class MainActivity : AppCompatActivity() {
     /** Changes tend to come in bursts, so [waitMs] lets them settle into one refresh. */
     private fun refreshLibrary(waitMs: Long = 0) {
         canReadVideos = hasVideoPermission()
-        if (!canReadVideos) return
+        // Without permission, Android still shows an app the videos it added itself.
+        if (!canReadVideos && !Saves.isPossible) return
         refreshJob?.cancel()
         refreshJob = lifecycleScope.launch {
             delay(waitMs)

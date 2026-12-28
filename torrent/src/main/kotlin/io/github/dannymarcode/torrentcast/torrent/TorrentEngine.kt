@@ -48,8 +48,8 @@ data class SavedTorrent(val id: String, val name: String)
  * The torrent client. Only what has been opened is active: closing a torrent stops it completely,
  * and the client itself shuts down a minute after the last one.
  *
- * Each torrent gets a folder of its own inside [folder]. What it has downloaded is deleted when it is closed,
- * leaving just enough to open it again without the link.
+ * Each torrent gets a folder of its own inside [folder]. Unless [keepsData] says otherwise, what it has downloaded
+ * is deleted when it is closed, leaving just enough to open it again without the link.
  * Everything here can take a while and belongs off the main thread, unless it says otherwise.
  */
 class TorrentEngine(
@@ -57,6 +57,8 @@ class TorrentEngine(
     private val log: ActivityLog = ActivityLog(),
     /** For tests, which keep to this machine. */
     private val adjustSettings: (SettingsPack) -> Unit = {},
+    /** Whether what a torrent has downloaded is still wanted after it is closed. */
+    private val keepsData: (id: String) -> Boolean = { false },
 ) : Closeable {
     private val session = SessionManager()
     private val open = ConcurrentHashMap<String, Torrent>()
@@ -69,7 +71,7 @@ class TorrentEngine(
         folder.mkdirs()
         // Left over from being closed at a bad moment.
         folder.listFiles().orEmpty().filter { it.isDirectory && !File(it, PROGRESS).exists() }.forEach { it.deleteRecursively() }
-        folder.listFiles().orEmpty().forEach { File(it, DATA).deleteRecursively() }
+        folder.listFiles().orEmpty().filterNot { keepsData(it.name) }.forEach { File(it, DATA).deleteRecursively() }
         session.addListener(object : AlertListener {
             override fun types() = LISTENING_FOR
             override fun alert(alert: Alert<*>) {
@@ -115,7 +117,14 @@ class TorrentEngine(
         if (allowed == mayDownload) return
         mayDownload = allowed
         log.add(if (allowed) "torrents may download" else "torrents paused, not on Wi-Fi")
-        open.values.forEach { it.setPaused(!allowed) }
+        open.values.forEach { it.setPaused(!allowed || it.id in held) }
+    }
+
+    private val held = mutableSetOf<String>()
+
+    /** Makes one torrent wait, to leave the network to another. */
+    @Synchronized fun hold(id: String, hold: Boolean) {
+        if (if (hold) held.add(id) else held.remove(id)) open[id]?.setPaused(hold || !mayDownload)
     }
 
     @Synchronized private fun add(asked: AddTorrentParams, name: String?): Torrent {
@@ -137,7 +146,7 @@ class TorrentEngine(
         params.flags = params.flags
             .or_(TorrentFlags.SEQUENTIAL_DOWNLOAD)
             .and_(TorrentFlags.AUTO_MANAGED.inv())
-            .let { if (mayDownload) it.and_(TorrentFlags.PAUSED.inv()) else it.or_(TorrentFlags.PAUSED) }
+            .let { if (mayDownload && id !in held) it.and_(TorrentFlags.PAUSED.inv()) else it.or_(TorrentFlags.PAUSED) }
 
         val error = error_code()
         val handle = session.swig().add_torrent(params.swig(), error)
@@ -163,10 +172,12 @@ class TorrentEngine(
         val error = error_code()
         val params = libtorrent.read_resume_data_ex(Vectors.bytes2byte_vector(saved.readBytes()), error)
         if (error.value() != 0) return null
-        // It was saved while it still had its data.
-        params.set_have_pieces(bitfield())
-        params.set_verified_pieces(bitfield())
-        params.set_unfinished_pieces(int_bitfield_map())
+        if (File(File(folder, id), DATA).list().isNullOrEmpty()) {
+            // It was saved while it still had its data.
+            params.set_have_pieces(bitfield())
+            params.set_verified_pieces(bitfield())
+            params.set_unfinished_pieces(int_bitfield_map())
+        }
         return AddTorrentParams(params)
     }
 
@@ -205,12 +216,18 @@ class TorrentEngine(
         session.remove(torrent.handle)
         // The client may still be putting its last few pieces away.
         Thread.sleep(300)
-        File(File(folder, id), DATA).deleteRecursively()
-        log.add("closed torrent $id and cleared its download")
+        val clear = !keepsData(id)
+        if (clear) clear(id)
+        log.add("closed torrent $id" + if (clear) " and cleared its download" else "")
         if (open.isEmpty()) {
             shutdown?.cancel(false)
             shutdown = timer.schedule(::stop, 60, TimeUnit.SECONDS)
         }
+    }
+
+    /** Deletes what a closed torrent has downloaded. */
+    @Synchronized fun clear(id: String) {
+        if (!open.containsKey(id)) File(File(folder, id), DATA).deleteRecursively()
     }
 
     @Synchronized private fun stop() {

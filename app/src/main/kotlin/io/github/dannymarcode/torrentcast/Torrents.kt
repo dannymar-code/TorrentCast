@@ -69,7 +69,7 @@ private val Uri.torrentId: String? get() = host.takeIf { scheme == "torrent" }
  * Opens torrents and hands their videos to the player. Functions are for the main thread unless
  * they say otherwise.
  */
-class Torrents(private val context: Context, private val log: ActivityLog) {
+class Torrents(private val context: Context, private val log: ActivityLog, private val saves: SaveList) {
     private val scope = MainScope()
 
     /** One thing at a time, in order. Closing a torrent can take a few seconds. */
@@ -77,7 +77,7 @@ class Torrents(private val context: Context, private val log: ActivityLog) {
     private val worker = Dispatchers.IO.limitedParallelism(1)
     private val folder = File(context.filesDir, "torrents")
     private val engine by lazy {
-        TorrentEngine(folder, log)
+        TorrentEngine(folder, log, keepsData = saves::needs)
     }
 
     private val mutableState = MutableStateFlow(TorrentsState())
@@ -89,11 +89,12 @@ class Torrents(private val context: Context, private val log: ActivityLog) {
     private var lookup: Job? = null
     @Volatile private var browsingId: String? = null
 
-    /** The stream made last for each torrent in use. */
-    private val streams = java.util.concurrent.ConcurrentHashMap<String, Streamer.StreamedFile>()
+    /** The videos in use, by address. */
+    private val streams = java.util.concurrent.ConcurrentHashMap<Uri, Streamer.StreamedFile>()
 
     /** Torrents can be huge, so they stay off mobile data. */
-    @Volatile private var onWifi = true
+    @Volatile var onWifi = true
+        private set
 
     fun attach(player: Player) {
         this.player = player
@@ -108,9 +109,9 @@ class Torrents(private val context: Context, private val log: ActivityLog) {
         }
         scope.launch {
             while (true) {
-                val id = player.state.value.let { it.now?.video?.torrentId ?: it.selection?.video?.torrentId }
-                if (id != null) {
-                    val download = withContext(Dispatchers.IO) { describe(id) }
+                val uri = watching().firstOrNull()
+                if (uri != null) {
+                    val download = withContext(Dispatchers.IO) { describe(uri) }
                     mutableState.update { it.copy(download = download) }
                 }
                 delay(1000)
@@ -118,8 +119,36 @@ class Torrents(private val context: Context, private val log: ActivityLog) {
         }
     }
 
-    private fun describe(id: String): Download? {
-        val stream = streams[id] ?: return null
+    /** Addresses of the videos in torrents that are playing or about to. */
+    private fun watching(): List<Uri> =
+        player.state.value.let { listOfNotNull(it.now?.video, it.selection?.video) }.filter { it.torrentId != null }.map { it.uri }
+
+    /** Whether someone is watching a different video that is still arriving. */
+    fun isWatchingSomethingElse(uri: Uri) = watching().any { it != uri && streams[it]?.isComplete != true }
+
+    fun isWatching(id: String) = watching().any { it.torrentId == id }
+
+    /** Makes a torrent wait, to leave the network to another. */
+    fun hold(id: String, hold: Boolean) {
+        scope.launch { withContext(worker) { engine.hold(id, hold) } }
+    }
+
+    /** Deletes a torrent's data, now that it isn't needed, even if more from it is wanted later. */
+    suspend fun clearIfUnused(id: String) = withContext(worker) {
+        if (isWatching(id) || browsingId == id) return@withContext
+        streams.keys.removeAll { it.torrentId == id }
+        engine.close(id)
+        engine.clear(id)
+    }
+
+    /** Deletes what a torrent left behind, unless it is open or still wanted. */
+    fun clearLeftovers(id: String) {
+        scope.launch { withContext(worker) { if (!saves.needs(id)) engine.clear(id) } }
+    }
+
+    private fun describe(uri: Uri): Download? {
+        val id = uri.torrentId ?: return null
+        val stream = streams[uri] ?: return null
         val torrent = engine.current(id) ?: return null
         val figures = runCatching { torrent.figures() }.getOrDefault(Figures(0, 0))
         val problem = torrent.problem ?: "Paused until you're back on Wi-Fi".takeIf { !onWifi && !stream.isComplete }
@@ -127,16 +156,17 @@ class Torrents(private val context: Context, private val log: ActivityLog) {
     }
 
     private fun inUse(): Set<String> = with(player.state.value) {
-        setOfNotNull(browsingId, selection?.video?.torrentId, now?.video?.torrentId)
+        setOfNotNull(browsingId, selection?.video?.torrentId, now?.video?.torrentId, saves.runningId)
     }
 
-    private fun tidy() {
+    /** Closes whatever is no longer in use. */
+    fun tidy() {
         scope.launch {
             withContext(worker) {
                 // Decided here rather than before queueing, or a torrent opened meanwhile would be closed again.
                 val keep = inUse()
                 engine.keepOnly(keep)
-                streams.keys.retainAll(keep)
+                streams.keys.removeAll { it.torrentId !in keep }
             }
             refreshSaved()
         }
@@ -295,25 +325,29 @@ class Torrents(private val context: Context, private val log: ActivityLog) {
 
     // ---- For the player, off the main thread ----
 
-    /** Lets a video or subtitle file inside a torrent be read. What isn't here yet is waited for. */
-    fun source(uri: Uri): Streamer.StreamedFile {
+    /**
+     * Lets a video or subtitle file inside a torrent be read. What isn't here yet is waited for.
+     * There has to be room for this many [copies] of it. If it isn't to come [first], it leaves alone
+     * whichever other video in the torrent is being downloaded.
+     */
+    fun source(uri: Uri, copies: Int = 1, first: Boolean = true): Streamer.StreamedFile {
         val id = uri.torrentId ?: throw MediaException("That video isn't in a torrent.")
         val torrent = engine.openSaved(id)
         val index = uri.lastPathSegment?.toIntOrNull()
         val file = torrent.files?.firstOrNull { it.index == index } ?: throw MediaException("That video isn't in the torrent any more.")
-        val stream = torrent.stream(file, main = file.isVideo)
+        val stream = torrent.stream(file, main = file.isVideo && first)
         if (file.isVideo) {
-            streams[id] = stream
-            val needed = stream.missingBytes + ROOM_TO_SPARE - folder.usableSpace
+            streams[uri] = stream
+            val needed = stream.missingBytes + stream.size * (copies - 1) + ROOM_TO_SPARE - folder.usableSpace
             if (needed > 0) throw MediaException("Your phone needs another ${maxOf(1, needed / 1_000_000)} MB free for this video.")
         }
         return stream
     }
 
-    fun figures(video: Video): Figures = video.torrentId?.let(engine::current)?.figures() ?: Figures(0, 0)
+    fun figures(uri: Uri): Figures = uri.torrentId?.let(engine::current)?.figures() ?: Figures(0, 0)
 
     /** Why a video can't be downloaded any further, if that's so. */
-    fun problem(video: Video): String? = video.torrentId?.let(engine::current)?.problem
+    fun problem(uri: Uri): String? = uri.torrentId?.let(engine::current)?.problem
 
     // ---- Network ----
 

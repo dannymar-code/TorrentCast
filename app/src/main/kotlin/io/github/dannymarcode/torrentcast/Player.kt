@@ -159,7 +159,7 @@ class Player(private val context: Context, private val log: ActivityLog, private
                                 resumeAtMs = savedPosition(video, info),
                             )
                         },
-                        onFailure = { selection.copy(error = torrents.problem(video) ?: explain(it)) },
+                        onFailure = { selection.copy(error = torrents.problem(video.uri) ?: explain(it)) },
                     ),
                 )
             }
@@ -458,8 +458,8 @@ class Player(private val context: Context, private val log: ActivityLog, private
         stream.prepareFor(from)
         while (true) {
             if (current.closed) throw MediaException("Cancelled")
-            torrents.problem(video)?.let { throw MediaException(it) }
-            val figures = torrents.figures(video)
+            torrents.problem(video.uri)?.let { throw MediaException(it) }
+            val figures = torrents.figures(video.uri)
             val seconds = if (figures.rate > perSecond * 1.5) 16 else if (figures.rate > perSecond) 30 else 60
             val needed = minOf(stream.size - from, (perSecond * seconds).toLong() + 1_000_000)
             val ready = stream.readyFrom(from)
@@ -567,7 +567,7 @@ class Player(private val context: Context, private val log: ActivityLog, private
         log.add("failed: $error ${error.cause?.message.orEmpty().takeLast(300)}")
         tryingExtras(false)
         closeAttempt()
-        updateNow { it.copy(phase = Phase.FAILED, message = torrents.problem(it.video) ?: explain(error)) }
+        updateNow { it.copy(phase = Phase.FAILED, message = torrents.problem(it.video.uri) ?: explain(error)) }
     }
 
     private fun say(message: String) = updateNow { if (it.phase == Phase.PREPARING) it.copy(message = message) else it }
