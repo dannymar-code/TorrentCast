@@ -339,6 +339,7 @@ class SwarmTest {
         val (link, _) = share(bytesPerSecond = 400_000, pieceSize = 1024 * 1024)
         val torrent = engine().openLink(link)
         waitFor("the list of files") { torrent.files != null }
+        kotlin.concurrent.thread(isDaemon = true) { while (true) { Thread.sleep(1500); runCatching { val st = torrent.handle.status(true); val sd = seeder.swig().get_torrents().first().status(); println("DBG ${torrent.problem} err=${st.errorCode().message} state=${st.state()} flags=${st.flags().to_int()} fin=${st.isFinished} peers=${st.numPeers()} wantedDone=${st.totalWantedDone()}/${st.totalWanted()} seederpeers=${sd.num_peers} last=$log") }.onFailure { println("DBG $it") } } }
         val streams = TorrentFile.inOrder(torrent.files!!).map { file -> torrent.stream(file).also { Thread.sleep(400) } }
         streams.zip(originals).forEach { (stream, original) ->
             assertArrayEquals(original.name, original.readBytes(), stream.bytes(0, stream.size.toInt()))
@@ -370,6 +371,7 @@ class SwarmTest {
         val torrent = engine().openLink(link)
         waitFor("the list of files") { torrent.files != null }
         val files = TorrentFile.inOrder(torrent.files!!)
+        kotlin.concurrent.thread(isDaemon = true) { while (true) { Thread.sleep(1500); runCatching { val st = torrent.handle.status(true); val sd = seeder.swig().get_torrents().first().status(); println("DBG ${torrent.problem} err=${st.errorCode().message} state=${st.state()} flags=${st.flags().to_int()} fin=${st.isFinished} peers=${st.numPeers()} wantedDone=${st.totalWantedDone()}/${st.totalWanted()} seederpeers=${sd.num_peers} last=$log") }.onFailure { println("DBG $it") } } }
         val begun = System.nanoTime()
         files.forEachIndexed { n, file ->
             val stream = torrent.stream(file)
