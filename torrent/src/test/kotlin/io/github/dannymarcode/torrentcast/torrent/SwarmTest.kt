@@ -334,6 +334,17 @@ class SwarmTest {
         }
     }
 
+    @Test fun `can want a file while a piece it shares with another has half arrived`() {
+        val originals = (1..12).map { n -> File(shared, "%02d.txt".format(n)).apply { writeBytes(Random(n).nextBytes(200_000)) } }
+        val (link, _) = share(bytesPerSecond = 400_000, pieceSize = 1024 * 1024)
+        val torrent = engine().openLink(link)
+        waitFor("the list of files") { torrent.files != null }
+        val streams = TorrentFile.inOrder(torrent.files!!).map { file -> torrent.stream(file).also { Thread.sleep(400) } }
+        streams.zip(originals).forEach { (stream, original) ->
+            assertArrayEquals(original.name, original.readBytes(), stream.bytes(0, stream.size.toInt()))
+        }
+    }
+
     @Test fun `finishes files one after another when it is slow`() {
         for (n in 1..8) File(shared, "$n.flac").writeBytes(Random(n).nextBytes(700_000 + n))
         val (link, _) = share(bytesPerSecond = 500_000, pieceSize = 128 * 1024)

@@ -4,6 +4,7 @@ import io.github.dannymarcode.torrentcast.core.ActivityLog
 import io.github.dannymarcode.torrentcast.core.MediaException
 import org.libtorrent4j.AddTorrentParams
 import org.libtorrent4j.AlertListener
+import org.libtorrent4j.Operation
 import org.libtorrent4j.Priority
 import org.libtorrent4j.SessionManager
 import org.libtorrent4j.SessionParams
@@ -30,6 +31,7 @@ import org.libtorrent4j.swig.settings_pack
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
@@ -193,7 +195,7 @@ class TorrentEngine(
         val error = error_code()
         val params = libtorrent.read_resume_data_ex(Vectors.bytes2byte_vector(saved.readBytes()), error)
         if (error.value() != 0) return null
-        if (File(File(folder, id), DATA).list().isNullOrEmpty()) {
+        if (File(File(folder, id), DATA).list().orEmpty().none { !it.endsWith(PARTS) }) {
             // It was saved while it still had its data.
             params.set_have_pieces(bitfield())
             params.set_verified_pieces(bitfield())
@@ -339,6 +341,7 @@ class TorrentEngine(
             val found = list(info)
             // Begin with the likeliest file while someone chooses. Wanting nothing at all, even for a moment, makes the
             // client think it has finished, so it hangs up on everyone and doesn't call them back for a while.
+            stretchPartFile()
             TorrentFile.likeliest(found)?.let { handle.prioritizeFiles(only(info.numFiles(), setOf(it.index))) }
             name = info.name()
             home.mkdirs()
@@ -363,7 +366,7 @@ class TorrentEngine(
                     val first = streams.isEmpty()
                     val already = synchronized(gate) {
                         if (ended) throw MediaException("That torrent was closed.")
-                        handle.prioritizeFiles(only(offsets.size, chosen))
+                        want(chosen)
                         if (first) whatIsHere() else emptyList()
                     }
                     if (first) streamer.arrived(already)
@@ -393,13 +396,59 @@ class TorrentEngine(
                 if (new.isNotEmpty()) {
                     synchronized(gate) {
                         if (ended) return
-                        handle.prioritizeFiles(only(offsets.size, streams.keys + new.map { it.index }))
+                        want(streams.keys + new.map { it.index })
                     }
                     new.forEach { streams[it.index] = streamer.file(offsets[it.index], it.size, isMain = false) }
                     stayInTouch()
                 }
                 streamer.queue(wanted.mapNotNull { streams[it.index] })
             }
+        }
+
+        /** Files being downloaded, by index. */
+        private var wanted = emptySet<Int>()
+
+        private fun want(files: Set<Int>) {
+            wanted = files
+            stretchPartFile()
+            handle.prioritizeFiles(only(offsets.size, files))
+        }
+
+        /**
+         * Pieces that also hold a bit of a file nobody wants are kept in a "part file". Once that file is wanted after all,
+         * its bit is moved out, and the client gives up on the whole torrent if the part file ends before the bit does. It
+         * does whenever the piece has only half arrived. So it is made as long as it could ever be. The rest of it is
+         * empty, which takes up no space, and what is still to come is written straight to the right place.
+         */
+        private fun stretchPartFile() {
+            val count = offsets.size.takeIf { it > 0 }?.let { handle.torrentFile()?.numPieces() } ?: return
+            val header = ((2 + count) * 4L + 1023) / 1024 * 1024
+            val name = ".${handle.swig().info_hashes()._best.to_hex()}$PARTS"
+            runCatching {
+                RandomAccessFile(File(File(home, DATA).apply { mkdirs() }, name), "rw").use {
+                    val full = header + count.toLong() * pieceLength
+                    if (it.length() < full) it.setLength(full)
+                }
+            }.onFailure { log.add("couldn't prepare the part file: $it") }
+        }
+
+        @Volatile private var retries = 0
+
+        /** For when that went wrong regardless. True if it's worth another try. */
+        private fun tryAgain(): Boolean {
+            if (home.usableSpace < 20_000_000 || retries >= 20) return false
+            retries++
+            val again = {
+                synchronized(gate) {
+                    if (!ended) {
+                        handle.swig().clear_error()
+                        want(wanted)
+                        settle()
+                        stayInTouch()
+                    }
+                }
+            }
+            return runCatching { timer.schedule({ runCatching(again) }, 300, TimeUnit.MILLISECONDS) }.isSuccess
         }
 
         /** After opening, the client looks at what is already on the phone. */
@@ -463,6 +512,8 @@ class TorrentEngine(
 
         // ---- What the client tells us. This is its own thread and must not be held up. ----
 
+        private var retrying = false
+
         internal fun heard(alert: Alert<*>) {
             when (alert) {
                 is PieceFinishedAlert -> {
@@ -488,9 +539,11 @@ class TorrentEngine(
                 }
                 is FileErrorAlert -> {
                     log.add("file trouble: ${alert.operation()} ${alert.filename().substringAfterLast('/')}")
-                    failed(alert.error().message)
+                    retrying = alert.operation() == Operation.PARTFILE_WRITE && tryAgain()
+                    if (!retrying) failed(alert.error().message)
                 }
-                is TorrentErrorAlert -> failed(alert.error().message)
+                // Follows the one above, about the same thing.
+                is TorrentErrorAlert -> if (retrying) retrying = false else failed(alert.error().message)
                 else -> when (alert.type()) {
                     AlertType.METADATA_RECEIVED -> lookForFiles()
                     AlertType.SAVE_RESUME_DATA_FAILED -> saving?.countDown()
@@ -535,6 +588,7 @@ class TorrentEngine(
         const val PROGRESS = "progress"
         const val NAME = "name"
         const val DATA = "data"
+        const val PARTS = ".parts"
         const val LINK = "link"
         const val SAVE_EVERY_NANOS = 20_000_000_000L
         val BUSY = setOf(
