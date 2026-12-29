@@ -213,7 +213,7 @@ class TorrentEngine(
             uploadRateLimit(500 * 1024)
             stopTrackerTimeout(1)
             alertQueueSize(10_000)
-            setInteger(settings_pack.int_types.min_reconnect_time.swigValue(), 10)
+            setInteger(settings_pack.int_types.min_reconnect_time.swigValue(), RECONNECT_SECONDS)
             // It can't read Android's list of certificates, so checking would shut out every secure tracker. They only
             // suggest who to ask, and what arrives is always checked against the torrent itself.
             setBoolean(settings_pack.bool_types.validate_https_trackers.swigValue(), false)
@@ -225,6 +225,25 @@ class TorrentEngine(
         params.setPosixDiskIO()
         session.start(params)
         log.add("torrent client started")
+    }
+
+    private var calledBackAt: Long? = null
+
+    /**
+     * Whoever shares a torrent hangs up once everything asked for has arrived, and is normally left alone for a while
+     * after that. When more is wanted it's fine to call straight back, for a moment.
+     */
+    private fun callBack() = synchronized(timer) {
+        val now = System.nanoTime()
+        if (timer.isShutdown || calledBackAt?.let { now - it < 20_000_000_000 } == true) return@synchronized
+        calledBackAt = now
+        val wait = { seconds: Int ->
+            if (session.isRunning) {
+                session.applySettings(SettingsPack().setInteger(settings_pack.int_types.min_reconnect_time.swigValue(), seconds))
+            }
+        }
+        wait(1)
+        timer.schedule({ runCatching { wait(RECONNECT_SECONDS) } }, 10, TimeUnit.SECONDS)
     }
 
     /** Stops every torrent except those in [ids]. */
@@ -348,9 +367,21 @@ class TorrentEngine(
                         if (first) whatIsHere() else emptyList()
                     }
                     if (first) streamer.arrived(already)
-                    streamer.file(offsets[file.index], file.size, main)
+                    streamer.file(offsets[file.index], file.size, main).also { stayInTouch() }
                 }
             }
+        }
+
+        /** Makes sure there is someone to ask, now that more is wanted. They may be about to hang up. */
+        private fun stayInTouch() {
+            // Fails only if the app is closing.
+            runCatching { for (seconds in longArrayOf(0, 1, 3)) timer.schedule({ runCatching(::callIfAlone) }, seconds, TimeUnit.SECONDS) }
+        }
+
+        private fun callIfAlone() = synchronized(gate) {
+            if (ended || !shouldRun(id, filesKnown = files != null)) return@synchronized
+            val status = handle.status(true)
+            if (status.numPeers() == 0 && !status.isFinished) callBack()
         }
 
         /** Has these [files] downloaded alongside and after the main one. Empty ones have nothing to download. */
@@ -365,6 +396,7 @@ class TorrentEngine(
                         handle.prioritizeFiles(only(offsets.size, streams.keys + new.map { it.index }))
                     }
                     new.forEach { streams[it.index] = streamer.file(offsets[it.index], it.size, isMain = false) }
+                    stayInTouch()
                 }
                 streamer.queue(wanted.mapNotNull { streams[it.index] })
             }
@@ -496,6 +528,7 @@ class TorrentEngine(
     }
 
     private companion object {
+        const val RECONNECT_SECONDS = 10
         const val PROGRESS = "progress"
         const val NAME = "name"
         const val DATA = "data"

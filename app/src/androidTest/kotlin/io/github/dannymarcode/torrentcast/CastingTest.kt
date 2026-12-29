@@ -649,6 +649,7 @@ class CastingTest {
             waitForSaves("one more") { list -> list.count { it.isDone } > done }
             onMain { saves.cancel(saves.state.value) }
             assertTrue(saves.state.value.isEmpty())
+            Log.i("TorrentCastTest", player.recentActivity().lines().filter { "kept" in it || "keeping" in it }.joinToString("\n"))
             Thread.sleep(2000)
             val kept = Downloads.list(context).size
             assertTrue("$kept were kept", kept in done + 1..15)
@@ -682,7 +683,12 @@ class CastingTest {
             val node = instrumentation.uiAutomation.rootInActiveWindow?.let(::everythingIn)?.filter(matches)
                 ?.mapNotNull { found -> generateSequence(found) { it.parent }.take(3).firstOrNull { it.isClickable } }?.firstOrNull()
             if (node?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) return Thread.sleep(1500)
-            check(System.currentTimeMillis() < end) { "Nothing on screen says $text" }
+            // Android can go on handing out how things looked before.
+            if (Build.VERSION.SDK_INT >= 34) instrumentation.uiAutomation.clearCache()
+            check(System.currentTimeMillis() < end) {
+                "Nothing on screen says $text, only " +
+                    instrumentation.uiAutomation.rootInActiveWindow?.let(::everythingIn)?.mapNotNull { it.text ?: it.contentDescription }
+            }
             Thread.sleep(300)
         }
     }

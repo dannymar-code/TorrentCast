@@ -14,7 +14,16 @@ jobs:
         with: { gradle-version: 8.11.1 }
       - run: |
           sudo apt-get update -qq; sudo apt-get install -y -qq meson ninja-build nasm pkg-config ffmpeg imagemagick
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK" > /dev/null
+          ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK" native/build.sh x86_64 > /tmp/n.log 2>&1 || tail -30 /tmp/n.log
+          ci/samples.sh
           sudo apt-get install -y -qq libavformat-dev libavcodec-dev libavutil-dev; mkdir -p /tmp/native
           cc -O2 native/mediaprobe.c -o /tmp/mediaprobe $(pkg-config --cflags --libs libavformat libavcodec libavutil)
           cc -O2 -fPIC -shared native/piecememory.c -o /tmp/native/libpiecememory.so -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux"
-          TORRENTCAST_FFMPEG=/usr/bin/ffmpeg TORRENTCAST_PROBE=/tmp/mediaprobe TORRENTCAST_NATIVE=/tmp/native gradle --no-daemon :torrent:test --tests '*fetches many*' -i 2>\&1 | grep -vE 'DEBUG|^$|Gradle' | cut -c1-300 | tail -150 || true
+          TORRENTCAST_FFMPEG=/usr/bin/ffmpeg TORRENTCAST_PROBE=/tmp/mediaprobe TORRENTCAST_NATIVE=/tmp/native gradle --no-daemon :torrent:test -i 2>&1 > /tmp/t.log || true; grep -A6 -E ' took |FAILED|BUILD|^e:' /tmp/t.log | cut -c1-300 | tail -90
+          true || gradle 2>&1 | grep -vE '^$|UP-TO-DATE' | tail -40
+          TORRENTCAST_ABIS=x86_64 gradle --no-daemon -q :app:assembleDebug :app:assembleDebugAndroidTest
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules; sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with: { api-level: 36, target: google_apis, arch: x86_64, profile: pixel_6, disable-animations: true, script: bash ci/look.sh }
