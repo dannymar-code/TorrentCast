@@ -486,7 +486,10 @@ class TorrentEngine(
                     }.onFailure { log.add("couldn't save torrent progress: $it") }
                     saving?.countDown()
                 }
-                is FileErrorAlert -> failed(alert.error().message)
+                is FileErrorAlert -> {
+                    log.add("file trouble: ${alert.operation()} ${alert.filename().substringAfterLast('/')}")
+                    failed(alert.error().message)
+                }
                 is TorrentErrorAlert -> failed(alert.error().message)
                 else -> when (alert.type()) {
                     AlertType.METADATA_RECEIVED -> lookForFiles()
