@@ -465,7 +465,7 @@ class Player(private val context: Context, private val log: ActivityLog, private
             val ready = stream.readyFrom(from)
             if (ready >= needed) break
             val speed = if (figures.peers == 0) "looking for others who have it" else "%.1f MB/s".format(figures.rate / 1e6)
-            say("Downloading enough to start: ${ready * 100 / needed}%, $speed")
+            say(if (torrents.needsWifi(video.uri)) WAITING_FOR_WIFI else "Downloading enough to start: ${ready * 100 / needed}%, $speed")
             Thread.sleep(300)
         }
         log.add("%.0f%% downloaded when starting".format(stream.progress * 100))

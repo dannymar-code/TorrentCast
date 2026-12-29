@@ -49,7 +49,14 @@ data class Browsing(
 )
 
 /** How the video being looked at or played is arriving. */
-data class Download(val torrent: String, val progress: Double, val complete: Boolean, val rate: Long, val peers: Int, val problem: String?)
+data class Download(
+    val torrent: String, val progress: Double, val complete: Boolean, val rate: Long, val peers: Int, val problem: String?,
+    /** What is still to come, in bytes. */
+    val missing: Long = 0,
+    /** Whether it is waiting only because the phone is on mobile data. */
+    val needsWifi: Boolean = false,
+    val onMobileData: Boolean = false,
+)
 
 data class TorrentsState(
     val saved: List<SavedTorrent> = emptyList(),
@@ -60,6 +67,8 @@ data class TorrentsState(
     /** Whether what is being opened is carrying on out of the way, instead of in front of everything. */
     val tucked: Boolean = false,
 )
+
+const val WAITING_FOR_WIFI = "Paused until you're back on Wi-Fi"
 
 /** Which torrent a video is in, or null if it's an ordinary file. */
 val Video.torrentId: String? get() = uri.torrentId
@@ -92,9 +101,32 @@ class Torrents(private val context: Context, private val log: ActivityLog, priva
     /** The videos in use, by address. */
     private val streams = java.util.concurrent.ConcurrentHashMap<Uri, Streamer.StreamedFile>()
 
-    /** Torrents can be huge, so they stay off mobile data. */
+    /** Torrents can be huge, so they stay off mobile data unless someone says otherwise. */
     @Volatile var onWifi = true
         private set
+
+    /** Videos that may use mobile data until the phone is back on Wi-Fi. */
+    private val onMobileData = java.util.concurrent.ConcurrentHashMap.newKeySet<Uri>()
+
+    fun usesMobileData(uri: Uri) = !onWifi && uri in onMobileData
+
+    fun needsWifi(uri: Uri) = !onWifi && uri !in onMobileData
+
+    /** Lets one video use mobile data. Only after asking, as it can be expensive. */
+    fun allowMobileData(uri: Uri) {
+        val id = uri.torrentId ?: return
+        if (onWifi) return
+        onMobileData += uri
+        log.add("mobile data allowed for a video")
+        scope.launch { withContext(worker) { engine.makeException(id, true) } }
+    }
+
+    fun endMobileData(uri: Uri) {
+        val id = uri.torrentId ?: return
+        if (onMobileData.remove(uri) && onMobileData.none { it.torrentId == id }) {
+            scope.launch { withContext(worker) { engine.makeException(id, false) } }
+        }
+    }
 
     fun attach(player: Player) {
         this.player = player
@@ -151,8 +183,12 @@ class Torrents(private val context: Context, private val log: ActivityLog, priva
         val stream = streams[uri] ?: return null
         val torrent = engine.current(id) ?: return null
         val figures = runCatching { torrent.figures() }.getOrDefault(Figures(0, 0))
-        val problem = torrent.problem ?: "Paused until you're back on Wi-Fi".takeIf { !onWifi && !stream.isComplete }
-        return Download(id, stream.progress, stream.isComplete, figures.rate, figures.peers, problem)
+        val needsWifi = needsWifi(uri) && !stream.isComplete
+        val problem = torrent.problem ?: WAITING_FOR_WIFI.takeIf { needsWifi }
+        return Download(
+            id, stream.progress, stream.isComplete, figures.rate, figures.peers, problem,
+            stream.missingBytes, needsWifi && torrent.problem == null, usesMobileData(uri),
+        )
     }
 
     private fun inUse(): Set<String> = with(player.state.value) {
@@ -167,6 +203,7 @@ class Torrents(private val context: Context, private val log: ActivityLog, priva
                 val keep = inUse()
                 engine.keepOnly(keep)
                 streams.keys.removeAll { it.torrentId !in keep }
+                onMobileData.removeAll { it.torrentId !in keep }
             }
             refreshSaved()
         }
@@ -200,7 +237,7 @@ class Torrents(private val context: Context, private val log: ActivityLog, priva
     fun openSaved(torrent: SavedTorrent) {
         // Already on its way, just out of sight.
         if (state.value.tucked && torrent.id in setOf(browsingId, player.state.value.selection?.video?.torrentId)) return untuck()
-        open(torrent.name, needsNetwork = false) { engine.openSaved(torrent.id) }
+        open(torrent.name) { engine.openSaved(torrent.id) }
     }
 
     /** Moves what is being opened out of the way. It carries on. */
@@ -210,9 +247,8 @@ class Torrents(private val context: Context, private val log: ActivityLog, priva
 
     private fun complain(problem: String) = mutableState.update { it.copy(browsing = Browsing("Can't open that", problem = problem), tucked = false) }
 
-    private fun open(title: String, needsNetwork: Boolean = true, opening: () -> TorrentEngine.Torrent) {
+    private fun open(title: String, opening: () -> TorrentEngine.Torrent) {
         lookup?.cancel()
-        if (needsNetwork && !onWifi) return complain("Join your Wi-Fi first. TorrentCast doesn't download over mobile data.")
         mutableState.update { it.copy(browsing = Browsing(title), tucked = false) }
         lookup = scope.launch {
             try {
@@ -262,6 +298,8 @@ class Torrents(private val context: Context, private val log: ActivityLog, priva
         val base = file.name.substringBeforeLast('.')
         val subtitles = everything.filter { it.isSubtitle && (alone || base in it.path) }.take(30)
         val address = { it: TorrentFile -> Uri.parse("torrent://${torrent.id}/${it.index}") }
+        // A yes to mobile data was for one video, not for everything beside it.
+        onMobileData.filter { it.torrentId == torrent.id && it != address(file) }.forEach(::endMobileData)
         player.select(
             Video(
                 address(file), file.name, file.size, folder = torrent.name,
@@ -354,17 +392,29 @@ class Torrents(private val context: Context, private val log: ActivityLog, priva
     private fun watchNetwork() {
         val manager = context.getSystemService(ConnectivityManager::class.java)
         runCatching {
+            manager.getNetworkCapabilities(manager.activeNetwork)?.let { if (isMobileOnly(it)) switchNetwork(wifi = false) }
             manager.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                private var latest: Network? = null
+
                 override fun onCapabilitiesChanged(network: Network, now: NetworkCapabilities) {
-                    // A VPN reports what it runs over as well as itself.
-                    val mobileOnly = now.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
-                        !now.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                    if (onWifi != mobileOnly) return
-                    onWifi = !mobileOnly
-                    scope.launch { withContext(worker) { engine.allowDownloading(onWifi) } }
+                    val moved = latest != null && latest != network
+                    latest = network
+                    val wifi = !isMobileOnly(now)
+                    if (wifi != onWifi) switchNetwork(wifi)
+                    if (moved) scope.launch { withContext(worker) { engine.networkChanged() } }
                 }
             })
         }.onFailure { log.add("couldn't watch the network: $it") }
+    }
+
+    /** A VPN reports what it runs over as well as itself. */
+    private fun isMobileOnly(now: NetworkCapabilities) =
+        now.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) && !now.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+
+    private fun switchNetwork(wifi: Boolean) {
+        onWifi = wifi
+        if (wifi) onMobileData.clear()
+        scope.launch { withContext(worker) { engine.allowDownloading(wifi) } }
     }
 
     private companion object {

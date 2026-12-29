@@ -26,7 +26,7 @@ Torrents normally arrive in a jumbled order. TorrentCast asks for the beginning 
 
 The converter and the TV read the video through a small web server in the app. If they get to a part that hasn't arrived, they are made to wait for it.
 
-- It only downloads over Wi-Fi.
+- It only downloads over Wi-Fi, unless you tap **Use mobile data** for a particular video.
 - It downloads and shares only while a video is open or playing.
 - What you only watch is temporary. It is deleted as soon as you stop, open something else instead, or next open the app. Coming back later downloads again from where you stopped.
 - If the download can't keep up, it waits for more and carries on from the same place.

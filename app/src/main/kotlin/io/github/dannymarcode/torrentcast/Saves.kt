@@ -33,7 +33,10 @@ enum class SaveState { WAITING, DOWNLOADING, COPYING, PAUSED, FAILED }
 data class Save(
     val uri: Uri, val fileName: String, val title: String, val size: Long, val state: SaveState,
     val progress: Double = 0.0, val rate: Long = 0, val peers: Int = 0, val message: String? = null,
+    /** Whether it is waiting only because the phone is on mobile data. */
+    val needsWifi: Boolean = false,
 ) {
+    val missing: Long get() = (size * (1 - progress)).toLong()
     val torrentId: String get() = uri.host.orEmpty()
     val isActive: Boolean get() = state == SaveState.WAITING || state == SaveState.DOWNLOADING || state == SaveState.COPYING
 }
@@ -99,7 +102,7 @@ class Saves(private val context: Context, private val list: SaveList, private va
     }
 
     fun pause(save: Save) {
-        list.change(save.uri) { it.copy(state = SaveState.PAUSED, rate = 0, message = null) }
+        list.change(save.uri) { it.copy(state = SaveState.PAUSED, rate = 0, message = null, needsWifi = false) }
         stopIfRunning(save)
     }
 
@@ -140,7 +143,7 @@ class Saves(private val context: Context, private val list: SaveList, private va
                 Log.e("TorrentCast", "couldn't keep a video", e)
                 log.add("couldn't keep ${next.fileName}: $e ${e.cause?.message.orEmpty()}")
                 val message = (e as? MediaException)?.message ?: torrents.problem(next.uri) ?: "Something went wrong: ${e.message}"
-                list.change(next.uri) { it.copy(state = SaveState.FAILED, rate = 0, message = message) }
+                list.change(next.uri) { it.copy(state = SaveState.FAILED, rate = 0, message = message, needsWifi = false) }
             }
         }.also { job ->
             job.invokeOnCompletion {
@@ -168,19 +171,22 @@ class Saves(private val context: Context, private val list: SaveList, private va
             torrents.hold(save.torrentId, giveWay && !torrents.isWatching(save.torrentId))
             if (!giveWay) withContext(Dispatchers.IO) { torrents.source(uri, copies = 2) }
             val figures = withContext(Dispatchers.IO) { torrents.figures(uri) }
+            val needsWifi = torrents.needsWifi(uri)
             val message = when {
-                !torrents.onWifi -> "Waiting for Wi-Fi"
+                needsWifi -> WAITING_FOR_WIFI
                 giveWay -> "Waiting for the video you're watching"
                 figures.peers == 0 -> "Looking for peers"
+                torrents.usesMobileData(uri) -> "%.1f MB/s on mobile data".format(figures.rate / 1e6)
                 else -> null
             }
-            list.change(uri) { it.copy(progress = stream.progress, rate = figures.rate, peers = figures.peers, message = message) }
+            list.change(uri) { it.copy(progress = stream.progress, rate = figures.rate, peers = figures.peers, message = message, needsWifi = needsWifi) }
             delay(1000)
         }
-        list.change(uri) { it.copy(state = SaveState.COPYING, progress = 1.0, rate = 0, message = null) }
+        list.change(uri) { it.copy(state = SaveState.COPYING, progress = 1.0, rate = 0, message = null, needsWifi = false) }
         if (Build.VERSION.SDK_INT >= 29) withContext(Dispatchers.IO) { copy(stream, save.fileName) }
         log.add("kept ${save.fileName}")
         list.change { all -> all.filter { it.uri != uri } }
+        torrents.endMobileData(uri)
         SaveService.announce(context, save)
         // Others from the same torrent may be waiting, but this one's data isn't needed any more.
         if (state.value.none { it.torrentId == save.torrentId && it.progress > 0 }) torrents.clearIfUnused(save.torrentId)

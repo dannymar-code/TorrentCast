@@ -110,6 +110,7 @@ class MainActivity : AppCompatActivity() {
                     if (player.state.value.selection?.video == video) player.dismissSelection()
                 }
             },
+            useMobileData = torrents::allowMobileData,
             pauseSave = saves::pause,
             resumeSave = saves::resume,
             cancelSave = saves::cancel,
