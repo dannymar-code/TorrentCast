@@ -334,6 +334,39 @@ class SwarmTest {
         }
     }
 
+    private fun watch(torrent: TorrentEngine.Torrent, say: () -> String) = kotlin.concurrent.thread(isDaemon = true) {
+        val t0 = System.nanoTime()
+        while (true) {
+            Thread.sleep(500)
+            runCatching {
+                val st = torrent.handle.status(true)
+                val peers = torrent.handle.swig().let { h -> val v = org.libtorrent4j.swig.peer_info_vector(); h.get_peer_info(v); v.map { "[f=${it.get_flags()} rq=${it.download_queue_length} tq=${it.target_dl_queue_length} to=${it.timed_out_requests} busy=${it.busy_requests} rate=${it.payload_down_speed} q=${it.receive_quota}] " } }
+                println("TRACE %.1f %s fin=%s rate=%d %s".format((System.nanoTime() - t0) / 1e9, say(), st.isFinished, st.downloadPayloadRate(), peers))
+            }.onFailure { println("TRACE $it") }
+        }
+    }
+
+    @Test fun `trace slow`() {
+        for (n in 1..20) File(shared, "%02d.flac".format(n)).writeBytes(Random(n).nextBytes(700_000 + n))
+        val (link, _) = share(bytesPerSecond = 400_000, pieceSize = 128 * 1024)
+        val torrent = engine().openLink(link)
+        waitFor("the list of files") { torrent.files != null }
+        val files = TorrentFile.inOrder(torrent.files!!)
+        Thread.sleep(1000)
+        val streams = mutableListOf<Streamer.StreamedFile>()
+        watch(torrent) { streams.toList().map { (it.progress * 100).toInt() }.toString() }
+        files.forEachIndexed { n, file ->
+            val stream = torrent.stream(file)
+            while (!stream.isComplete) {
+                torrent.stream(file)
+                torrent.queue(files.drop(n + 1).take(40))
+                if (streams.isEmpty()) files.forEach { streams += torrent.stream(it, main = false) }
+                Thread.sleep(150)
+            }
+            println("TRACE done $n")
+        }
+    }
+
     @Test fun `fetches many small files without pausing between them`() {
         val originals = (1..60).associate { n ->
             val file = File(shared, "Disc ${n % 3}/$n.mp3").apply { parentFile.mkdirs() }
@@ -345,7 +378,10 @@ class SwarmTest {
         waitFor("the list of files") { torrent.files != null }
         val files = TorrentFile.inOrder(torrent.files!!)
         val begun = System.nanoTime()
+        var at = 0
+        watch(torrent) { "at $at" }
         files.forEachIndexed { n, file ->
+            at = n
             val stream = torrent.stream(file)
             torrent.queue(files.drop(n + 1).take(40))
             assertArrayEquals(file.name, originals.getValue(file.name).readBytes(), stream.bytes(0, stream.size.toInt()))
