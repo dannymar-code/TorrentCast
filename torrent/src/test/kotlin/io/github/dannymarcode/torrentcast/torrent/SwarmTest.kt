@@ -324,30 +324,32 @@ class SwarmTest {
         assertThrows(MediaException::class.java) { engine.openLink("magnet:?xt=urn:btih:zzz") }
         assertThrows(MediaException::class.java) { engine.openFile("not a torrent".toByteArray()) }
         engine.allowDownloading(false)
-        val torrent = engine.openFile(contents)
+        engine.openFile(contents).let { known ->
+            val stream = known.stream(known.files!!.single { it.name == "Night Harbour.mkv" })
+            Thread.sleep(1000)
+            assertEquals(0.0, stream.progress, 0.0)
+            engine.close(known.id)
+            File(work, "phone/${known.id}").deleteRecursively()
+        }
+
+        // Only finding out what is inside goes ahead.
+        val torrent = engine.openLink(link)
+        waitFor("the list of files") { torrent.files != null }
         val stream = torrent.stream(torrent.files!!.single { it.name == "Night Harbour.mkv" })
         Thread.sleep(2000)
-        assertEquals(0.0, stream.progress, 0.0)
+        val before = stream.progress
+        assertTrue("$before got through", before < 0.05)
         engine.makeException(torrent.id, true)
-        waitFor("the one that was let through") { stream.progress > 0 }
+        waitFor("the one that was let through") { stream.progress > before + 0.02 }
         engine.makeException(torrent.id, false)
         Thread.sleep(1500)
         val stopped = stream.progress
         Thread.sleep(1500)
         assertEquals("stops again", stopped, stream.progress, 0.02)
-
-        // Only finding out what is inside goes ahead.
-        engine.close(torrent.id)
-        File(work, "phone").deleteRecursively()
-        val fromLink = engine.openLink(link)
-        waitFor("the list of files") { fromLink.files != null }
-        val paused = fromLink.stream(fromLink.files!!.single { it.name == "Night Harbour.mkv" })
-        Thread.sleep(2000)
-        assertTrue("${paused.progress} got through", paused.progress < 0.05)
         engine.networkChanged()
         engine.allowDownloading(true)
         assertEquals(torrent.id, engine.openLink(link).id)
-        waitFor("the download") { paused.progress > 0.1 }
+        waitFor("the download") { stream.progress > stopped + 0.05 }
         engine.close(torrent.id)
         engine.openLink(link).let { again ->
             waitFor("files") { again.files != null }
