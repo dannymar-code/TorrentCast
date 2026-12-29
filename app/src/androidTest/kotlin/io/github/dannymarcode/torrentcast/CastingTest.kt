@@ -236,6 +236,9 @@ class CastingTest {
         return "d4:info".toByteArray() + info + "e".toByteArray() to hash
     }
 
+    /** How the sharing is going, for when a test fails. */
+    private var sharing: () -> String = { "not sharing" }
+
     /** Shares some of the test videos from inside this app, and gives the magnet link to them. Nothing leaves the phone. */
     private fun share(bytesPerSecond: Int, vararg assets: String, use: (String) -> Unit) {
         val home = File(context.cacheDir, "shared/Harbour Nights").apply { deleteRecursively(); mkdirs() }
@@ -245,9 +248,9 @@ class CastingTest {
             instrumentation.context.assets.open(asset.substringBefore('=')).use { input -> File(home, name).outputStream().use { input.copyTo(it) } }
         }
         File(home, "h264_ac3.srt").writeText("1\n00:00:01,000 --> 00:00:04,000\nHello from beside the film\n")
-        val port = ServerSocket(0).use { it.localPort }
+        val asked = ServerSocket(0).use { it.localPort }
         val seeder = SessionManager()
-        val settings = SettingsPack().listenInterfaces("127.0.0.1:$port")
+        val settings = SettingsPack().listenInterfaces("127.0.0.1:$asked")
         settings.setEnableDht(false)
         settings.setEnableLsd(false)
         seeder.start(SessionParams(settings).apply { setPosixDiskIO() })
@@ -261,8 +264,12 @@ class CastingTest {
                 handle = seeder.find(info.infoHash())
             }
             handle.uploadLimit = bytesPerSecond
+            // It takes another port if that one was snapped up in the meantime.
+            val port = seeder.swig().listen_port()
+            sharing = { "sharing on port $port, ${handle.status(true).numPeers()} connected" }
             use("magnet:?xt=urn:btih:$hash&dn=Harbour+Nights&x.pe=127.0.0.1:$port")
         } finally {
+            sharing = { "not sharing" }
             seeder.stop()
         }
     }
@@ -273,7 +280,7 @@ class CastingTest {
             val state = context.torrents.state.value
             if (condition(state)) return state
             check(state.browsing?.problem == null) { "Failed waiting for $what: ${state.browsing?.problem}\n${player.recentActivity()}" }
-            check(System.currentTimeMillis() < end) { "Gave up waiting for $what. State: $state\n${player.recentActivity()}" }
+            check(System.currentTimeMillis() < end) { "Gave up waiting for $what, ${sharing()}. State: $state\n${player.recentActivity()}" }
             Thread.sleep(100)
         }
     }
