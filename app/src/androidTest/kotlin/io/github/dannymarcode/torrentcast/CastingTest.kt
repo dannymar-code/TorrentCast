@@ -508,12 +508,16 @@ class CastingTest {
         assertEquals(listOf("Show.S01E02.mp4"), kept().map { it.fileName })
     }
 
+    private fun everythingIn(node: AccessibilityNodeInfo): List<AccessibilityNodeInfo> =
+        listOf(node) + (0 until node.childCount).mapNotNull(node::getChild).flatMap(::everythingIn)
+
     /** Presses whatever says exactly this, in whichever window is in front. */
     private fun tapOn(text: String) {
         val end = System.currentTimeMillis() + 20_000
         while (true) {
-            var node = instrumentation.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(text)?.firstOrNull { it.text?.toString() == text }
-            while (node != null && !node.isClickable) node = node.parent
+            // Every match, as a title or another window's copy may say the same without being a button.
+            val node = instrumentation.uiAutomation.rootInActiveWindow?.let(::everythingIn)?.filter { it.text?.toString() == text }
+                ?.mapNotNull { found -> generateSequence(found) { it.parent }.take(3).firstOrNull { it.isClickable } }?.firstOrNull()
             if (node?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) return Thread.sleep(1500)
             check(System.currentTimeMillis() < end) { "Nothing on screen says $text" }
             Thread.sleep(300)
