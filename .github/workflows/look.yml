@@ -19,7 +19,8 @@ jobs:
           cc -O2 -fPIC -shared native/piecememory.c -o /tmp/native/libpiecememory.so -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux"
           true || gradle 2>&1 | grep -vE '^$|UP-TO-DATE' | tail -40
           run() { TORRENTCAST_FFMPEG=/usr/bin/ffmpeg TORRENTCAST_PROBE=/tmp/mediaprobe TORRENTCAST_NATIVE=/tmp/native gradle --no-daemon :torrent:test "$@" --rerun -i 2>/dev/null > /tmp/x.log || true; grep -A9 -E ' took |FAILED|^e:|file trouble|torrent stopped' /tmp/x.log | grep -vE 'daemon|gradle|XML|HTML|watch|JVM' | cut -c1-260 || true; }
-          echo "=== everything"; run
-          for i in 1 2 3 4; do echo "=== normal"; run --tests '*fetches many*' --tests '*half arrived*'; done
-          sed -i 's/if (it.length() < full) it.setLength(full)/if (retries > 0 \&\& it.length() < full) it.setLength(full)/' torrent/src/main/kotlin/io/github/dannymarcode/torrentcast/torrent/TorrentEngine.kt; git diff --stat
-          for i in 1 2 3 4; do echo "=== only trying again"; run --tests '*fetches many*' --tests '*half arrived*'; done
+          F=torrent/src/main/kotlin/io/github/dannymarcode/torrentcast/torrent/TorrentEngine.kt
+          sed -i -E 's/^( *)stretchPartFile\(\)$/\1if (retries > 0) stretchPartFile()/' $F; git diff --stat; git diff | grep '^[+]'
+          for i in 1 2 3 4 5; do echo "=== only trying again"; run --tests '*fetches many*' --tests '*half arrived*'; done
+          sed -i -E 's/&& tryAgain\(\)/\&\& false/' $F
+          for i in 1 2 3 4 5; do echo "=== neither"; run --tests '*fetches many*' --tests '*half arrived*'; done
