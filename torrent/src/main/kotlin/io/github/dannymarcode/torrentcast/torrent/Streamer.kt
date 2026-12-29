@@ -110,15 +110,9 @@ class Streamer(private val pieces: Pieces) {
         }
         newestFirst.forEach { soonest += window(it.file, it.at) }
         soonest.removeAll { here[it] }
-        // Only while the same file is the main one. Something being watched shouldn't have to share.
+        // Only while the same file is the main one, as something being watched shouldn't have to share. They aren't
+        // hurried along: the client would keep putting them in front of the main one, and never finish it.
         val after = queue?.takeIf { it.first === video }?.second.orEmpty().filter { here.nextClearBit(it.firstPiece) <= it.lastPiece }
-        after.forEach { file ->
-            var next = here.nextClearBit(file.firstPiece)
-            while (next <= file.lastPiece && soonest.size < MOST_AT_ONCE) {
-                soonest += next
-                next = here.nextClearBit(next + 1)
-            }
-        }
 
         val onwards = if (video == null) {
             IntRange.EMPTY

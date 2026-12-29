@@ -175,26 +175,26 @@ class StreamerTest {
         assertEquals(3..183, client.onwards)
     }
 
-    @Test fun `files in the queue come along with the main one and carry on after it`() {
+    @Test fun `files in the queue follow the main one`() {
         val small = Streamer(client)
         val first = small.file(0, 3L * mega, isMain = true)
         val others = (1..5).map { small.file(it * 10L * mega, 2L * mega, isMain = false) }
-        assertFalse("not before they're queued", 10 in client.soonest)
+        assertEquals("not before they're queued", 0..2, client.onwards)
         small.queue(others)
-        assertEquals("the main one first", listOf(0, 2, 1), client.soonest.take(3))
-        assertEquals(listOf(10, 11, 20, 21, 30, 31, 40, 41, 50, 51), client.soonest.drop(3))
+        assertEquals("only the main one is urgent", listOf(0, 2, 1), client.soonest)
         assertEquals("in order to the last of them", 0..51, client.onwards)
-        repeat(13) { client.next()!!.let { client.arrived += it; small.arrived(it) } }
-        assertTrue(first.isComplete && others.all { it.isComplete })
+        (0..2).forEach { client.arrived += it; small.arrived(it) }
+        assertTrue(first.isComplete)
+        assertEquals(10..51, client.onwards)
+        (10..11).forEach { client.arrived += it; small.arrived(it) }
+        assertEquals(20..51, client.onwards)
 
         // Something being watched doesn't share.
         val watched = small.file(100L * mega, 50L * mega, isMain = true)
-        small.queue(listOf(watched))
-        val later = small.file(180L * mega, 5L * mega, isMain = false)
-        small.queue(listOf(later))
-        assertTrue(180 in client.soonest)
+        assertEquals(100..149, client.onwards)
         small.watch(first)
-        assertFalse(180 in client.soonest)
+        assertEquals(20..51, client.onwards)
+        assertFalse(watched.isComplete)
     }
 
     private fun waitFor(condition: () -> Boolean) {

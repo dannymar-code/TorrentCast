@@ -18,4 +18,4 @@ jobs:
           cc -O2 native/mediaprobe.c -o /tmp/mediaprobe $(pkg-config --cflags --libs libavformat libavcodec libavutil)
           cc -O2 -fPIC -shared native/piecememory.c -o /tmp/native/libpiecememory.so -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux"
           true || gradle 2>&1 | grep -vE '^$|UP-TO-DATE' | tail -40
-          for i in 1 2 3; do TORRENTCAST_NATIVE=/tmp/native gradle --no-daemon :torrent:test --tests '*fetches many*' --tests '*trace*' --rerun -i 2>/dev/null | grep -E ' took |TRACE|FAILED|Error:' | cut -c1-260 || true; done
+          for i in 1 2 3; do TORRENTCAST_NATIVE=/tmp/native gradle --no-daemon :torrent:test --tests '*fetches many*' --tests '*one after another*' --rerun -i 2>/dev/null > /tmp/x.log || true; grep -A9 -E ' took |FAILED|^e:' /tmp/x.log | cut -c1-260 || true; done
