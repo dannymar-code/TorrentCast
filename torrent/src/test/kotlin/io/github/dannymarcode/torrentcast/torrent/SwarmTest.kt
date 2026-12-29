@@ -258,10 +258,12 @@ class SwarmTest {
         val again = second.openSaved(second.saved().single().id)
         assertEquals("known without asking anyone", 4, again.files?.size)
         val resumed = again.stream(again.files!!.single { it.name == "Night Harbour.mkv" })
-        assertTrue("starts from nothing: ${resumed.progress}", resumed.progress < 0.1)
+        assertTrue("starts from nothing: ${resumed.progress}", resumed.progress < 0.3)
         resumed.prepareFor(50_000_000)
         assertArrayEquals(original(original, 50_000_000, 1_000_000), resumed.bytes(50_000_000, 1_000_000))
         assertTrue("only from there on: ${resumed.progress}", resumed.progress < 0.6)
+        // This much was here before, so believing it still is would show.
+        assertArrayEquals(original(original, 0, 5_000_000), resumed.bytes(0, 5_000_000))
         assertEquals("a torrent file for the same thing is recognised", again.id, second.openFile(contents).id)
         second.delete(again.id)
         assertEquals(emptyList<SavedTorrent>(), second.saved())

@@ -668,8 +668,9 @@ class CastingTest {
         assertEquals("a_b/CD 1", Downloads.clean("a:b/ CD 1./../."))
     }
 
+    /** Asks the app itself each time, as Android can go on handing out how things looked before. */
     private fun everythingIn(node: AccessibilityNodeInfo): List<AccessibilityNodeInfo> =
-        listOf(node) + (0 until node.childCount).mapNotNull(node::getChild).flatMap(::everythingIn)
+        if (!node.refresh()) emptyList() else listOf(node) + (0 until node.childCount).mapNotNull(node::getChild).flatMap(::everythingIn)
 
     /** Presses whatever says exactly this, in whichever window is in front. */
     private fun tapOn(text: String) = tapWhere(text) { it.text?.toString() == text || it.contentDescription?.toString() == text }
@@ -683,8 +684,6 @@ class CastingTest {
             val node = instrumentation.uiAutomation.rootInActiveWindow?.let(::everythingIn)?.filter(matches)
                 ?.mapNotNull { found -> generateSequence(found) { it.parent }.take(3).firstOrNull { it.isClickable } }?.firstOrNull()
             if (node?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) return Thread.sleep(1500)
-            // Android can go on handing out how things looked before.
-            if (Build.VERSION.SDK_INT >= 34) instrumentation.uiAutomation.clearCache()
             check(System.currentTimeMillis() < end) {
                 "Nothing on screen says $text, only " +
                     instrumentation.uiAutomation.rootInActiveWindow?.let(::everythingIn)?.mapNotNull { it.text ?: it.contentDescription }
