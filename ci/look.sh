@@ -2,7 +2,7 @@
 adb install -g app/build/outputs/apk/debug/app-debug.apk; adb install app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 adb shell mkdir -p /sdcard/Movies; adb push app/src/androidTest/assets/plain.mp4 "/sdcard/Movies/Harbour Lights.mp4"; adb shell content call --method scan_volume --uri content://media --arg external_primary; sleep 4
 for i in $(seq 60); do adb shell dumpsys connectivity | grep -q "WIFI CONNECTED" && break; sleep 2; done; sleep 5
-for t in CastingTest#usesMobileDataOnlyWhenAllowed; do adb shell am instrument -w -e class "$APP.$t" "$APP.test/androidx.test.runner.AndroidJUnitRunner" | tail -15; done
+for t in CastingTest#restartsOverAndOver CastingTest#castsFromAMagnetLinkWhileItDownloads; do adb shell am instrument -w -e class "$APP.$t" "$APP.test/androidx.test.runner.AndroidJUnitRunner" | tail -15; done
 adb logcat -d | grep -E 'TorrentCastTest|TorrentCast *:' | cut -c1-300 | tail -60
 adb pull /sdcard/Android/data/$APP/files shots
 for f in shots/series-mobile*.png; do convert "$f" -resize 400x -quality 60 /tmp/x.jpg; echo "IMG $(basename $f) $(base64 -w0 /tmp/x.jpg)"; done
