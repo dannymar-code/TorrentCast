@@ -48,8 +48,8 @@ data class SavedTorrent(val id: String, val name: String)
  * The torrent client. Only what has been opened is active: closing a torrent stops it completely,
  * and the client itself shuts down a minute after the last one.
  *
- * Each torrent gets a folder of its own inside [folder]. What it has downloaded is deleted when it is closed,
- * leaving just enough to open it again without the link.
+ * Each torrent gets a folder of its own inside [folder]. Unless [keepsData] says otherwise, what it has downloaded
+ * is deleted when it is closed, leaving just enough to open it again without the link.
  * Everything here can take a while and belongs off the main thread, unless it says otherwise.
  */
 class TorrentEngine(
@@ -57,19 +57,28 @@ class TorrentEngine(
     private val log: ActivityLog = ActivityLog(),
     /** For tests, which keep to this machine. */
     private val adjustSettings: (SettingsPack) -> Unit = {},
+    /** Whether what a torrent has downloaded is still wanted after it is closed. */
+    private val keepsData: (id: String) -> Boolean = { false },
 ) : Closeable {
-    private val session = SessionManager()
+    private val session = SessionManager(true)
     private val open = ConcurrentHashMap<String, Torrent>()
     private val timer = Executors.newSingleThreadScheduledExecutor { Thread(it, "torrents").apply { isDaemon = true } }
     private var shutdown: ScheduledFuture<*>? = null
     private val stateFile = File(folder, "client.state")
-    private var mayDownload = true
+    @Volatile private var mayDownload = true
 
     init {
         folder.mkdirs()
         // Left over from being closed at a bad moment.
         folder.listFiles().orEmpty().filter { it.isDirectory && !File(it, PROGRESS).exists() }.forEach { it.deleteRecursively() }
-        folder.listFiles().orEmpty().forEach { File(it, DATA).deleteRecursively() }
+        folder.listFiles().orEmpty().filterNot { keepsData(it.name) }.forEach { File(it, DATA).deleteRecursively() }
+        session.addListener(object : AlertListener {
+            override fun types(): IntArray? = null
+            override fun alert(alert: Alert<*>) {
+                val m = alert.message()
+                if (!Regex("block|PIECE|tick|QUEUE|UNCHOKE|dht", RegexOption.IGNORE_CASE).containsMatchIn(m)) synchronized(TRACE) { TRACE += "%.3f %s: %s".format(System.nanoTime() / 1e9 % 1000, alert.type(), m.take(220)) }
+            }
+        })
         session.addListener(object : AlertListener {
             override fun types() = LISTENING_FOR
             override fun alert(alert: Alert<*>) {
@@ -115,7 +124,34 @@ class TorrentEngine(
         if (allowed == mayDownload) return
         mayDownload = allowed
         log.add(if (allowed) "torrents may download" else "torrents paused, not on Wi-Fi")
-        open.values.forEach { it.setPaused(!allowed) }
+        if (allowed) excepted.clear()
+        open.values.forEach { it.settle() }
+    }
+
+    /** Torrents that are waiting for another. */
+    private val held = ConcurrentHashMap.newKeySet<String>()
+
+    /** Torrents that may download even when others may not. */
+    private val excepted = ConcurrentHashMap.newKeySet<String>()
+
+    private fun mayRun(id: String) = (mayDownload || id in excepted) && id !in held
+
+    /** Finding out what is in a torrent takes next to nothing, so that is always allowed. */
+    private fun shouldRun(id: String, filesKnown: Boolean) = mayRun(id) || !filesKnown && id !in held
+
+    /** Makes one torrent wait, to leave the network to another. */
+    @Synchronized fun hold(id: String, hold: Boolean) {
+        if (if (hold) held.add(id) else held.remove(id)) open[id]?.settle()
+    }
+
+    /** Lets one torrent download although [allowDownloading] says no. Forgotten once it says yes, or the torrent is closed. */
+    @Synchronized fun makeException(id: String, allowed: Boolean) {
+        if (if (allowed) !mayDownload && excepted.add(id) else excepted.remove(id)) open[id]?.settle()
+    }
+
+    /** To be called when the phone moves to another network, because connections belong to the one they were made on. */
+    @Synchronized fun networkChanged() {
+        if (session.isRunning) session.reopenNetworkSockets()
     }
 
     @Synchronized private fun add(asked: AddTorrentParams, name: String?): Torrent {
@@ -137,7 +173,7 @@ class TorrentEngine(
         params.flags = params.flags
             .or_(TorrentFlags.SEQUENTIAL_DOWNLOAD)
             .and_(TorrentFlags.AUTO_MANAGED.inv())
-            .let { if (mayDownload) it.and_(TorrentFlags.PAUSED.inv()) else it.or_(TorrentFlags.PAUSED) }
+            .let { if (shouldRun(id, filesKnown = params.torrentInfo != null)) it.and_(TorrentFlags.PAUSED.inv()) else it.or_(TorrentFlags.PAUSED) }
 
         val error = error_code()
         val handle = session.swig().add_torrent(params.swig(), error)
@@ -146,6 +182,7 @@ class TorrentEngine(
         val known = File(home, NAME).takeIf { it.exists() }?.readText()
         return Torrent(id, home, TorrentHandle(handle), known ?: name ?: "Torrent").also {
             open[id] = it
+            it.settle()
             it.lookForFiles()
         }
     }
@@ -163,10 +200,12 @@ class TorrentEngine(
         val error = error_code()
         val params = libtorrent.read_resume_data_ex(Vectors.bytes2byte_vector(saved.readBytes()), error)
         if (error.value() != 0) return null
-        // It was saved while it still had its data.
-        params.set_have_pieces(bitfield())
-        params.set_verified_pieces(bitfield())
-        params.set_unfinished_pieces(int_bitfield_map())
+        if (File(File(folder, id), DATA).list().isNullOrEmpty()) {
+            // It was saved while it still had its data.
+            params.set_have_pieces(bitfield())
+            params.set_verified_pieces(bitfield())
+            params.set_unfinished_pieces(int_bitfield_map())
+        }
         return AddTorrentParams(params)
     }
 
@@ -202,15 +241,22 @@ class TorrentEngine(
         val torrent = open[id] ?: return
         torrent.finish()
         open.remove(id)
+        excepted.remove(id)
         session.remove(torrent.handle)
         // The client may still be putting its last few pieces away.
         Thread.sleep(300)
-        File(File(folder, id), DATA).deleteRecursively()
-        log.add("closed torrent $id and cleared its download")
+        val clear = !keepsData(id)
+        if (clear) clear(id)
+        log.add("closed torrent $id" + if (clear) " and cleared its download" else "")
         if (open.isEmpty()) {
             shutdown?.cancel(false)
             shutdown = timer.schedule(::stop, 60, TimeUnit.SECONDS)
         }
+    }
+
+    /** Deletes what a closed torrent has downloaded. */
+    @Synchronized fun clear(id: String) {
+        if (!open.containsKey(id)) File(File(folder, id), DATA).deleteRecursively()
     }
 
     @Synchronized private fun stop() {
@@ -274,6 +320,7 @@ class TorrentEngine(
         internal fun lookForFiles() = synchronized(gate) {
             if (files != null || ended) return@synchronized
             val info = handle.torrentFile()?.takeIf { it.isValid } ?: return@synchronized
+            if (!mayRun(id)) handle.pause()
             val listed = info.files()
             pieceLength = info.pieceLength()
             offsets = (0 until info.numFiles()).map(listed::fileOffset)
@@ -336,8 +383,12 @@ class TorrentEngine(
             Figures(status.numPeers(), status.downloadPayloadRate().toLong())
         }
 
-        internal fun setPaused(paused: Boolean) = synchronized(gate) {
-            if (!ended) if (paused) handle.pause() else handle.resume()
+        /** Runs or pauses, whichever it should be doing now. */
+        internal fun settle() = synchronized(gate) {
+            if (ended) return@synchronized
+            // Someone paying for their data wants next to none of it spent on sharing.
+            handle.uploadLimit = if (mayDownload) -1 else 20_000
+            if (shouldRun(id, filesKnown = files != null)) handle.resume() else handle.pause()
         }
 
         // ---- For the streamer ----
@@ -450,3 +501,5 @@ class TorrentEngine(
         )
     }
 }
+
+val TRACE = mutableListOf<String>()

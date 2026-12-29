@@ -284,6 +284,60 @@ class SwarmTest {
         }
     }
 
+    @Test fun `keeps a download that is still wanted, even if the app is ended`() {
+        val original = makeFiles()
+        val (link, _) = share(bytesPerSecond = 20_000_000)
+        var wanted = true
+        fun engine() = TorrentEngine(File(work, "phone"), log, { stayHome(it) }, { wanted }).also { engines += it }
+        val first = engine()
+        val torrent = first.openLink(link)
+        waitFor("the list of files") { torrent.files != null }
+        val stream = torrent.stream(torrent.files!!.single { it.name == "Night Harbour.mkv" })
+        stream.bytes(0, 20_000_000)
+        first.close(torrent.id)
+        val again = first.openSaved(torrent.id)
+        val resumed = again.stream(again.files!!.single { it.name == "Night Harbour.mkv" })
+        assertTrue("${resumed.readyFrom(0)} bytes kept", resumed.readyFrom(0) >= 20_000_000)
+        first.close()
+
+        val second = engine()
+        val later = second.openSaved(torrent.id)
+        val after = later.stream(later.files!!.single { it.name == "Night Harbour.mkv" })
+        assertTrue("${after.readyFrom(0)} bytes kept", after.readyFrom(0) >= 20_000_000)
+        assertArrayEquals(original(original, 10_000_000, 1_000_000), after.bytes(10_000_000, 1_000_000))
+        second.hold(torrent.id, true)
+        Thread.sleep(1500)
+        val held = after.progress
+        Thread.sleep(1500)
+        assertEquals("waits when told to", held, after.progress, 0.02)
+        second.hold(torrent.id, false)
+        waitFor("all of it") { after.isComplete }
+        wanted = false
+        second.close(torrent.id)
+        assertFalse(File(work, "phone/${torrent.id}/data").exists())
+    }
+
+    @Test fun `restarts`() {
+        makeFiles()
+        val (link, _) = share(bytesPerSecond = 40_000_000)
+        val times = mutableListOf<Double>()
+        repeat(60) { n ->
+            synchronized(TRACE) { TRACE.clear() }
+            val engine = engine()
+            val begun = System.nanoTime()
+            val torrent = engine.openLink(link)
+            while (torrent.files == null && System.nanoTime() - begun < 45_000_000_000) Thread.sleep(10)
+            val took = (System.nanoTime() - begun) / 1e9
+            times += took
+            if (took > 3) { println("SLOW $n took $took"); synchronized(TRACE) { TRACE.take(90).forEach { println("LT $it") } } }
+            val id = torrent.id
+            engine.close()
+            engines -= engine
+            File(work, "phone/$id").deleteRecursively()
+        }
+        println("TIMES " + times.joinToString(" ") { "%.1f".format(it) })
+    }
+
     @Test fun `pauses away from Wi-Fi and says when a link is bad`() {
         makeFiles()
         val (link, contents) = share(bytesPerSecond = 3_000_000)
@@ -291,12 +345,32 @@ class SwarmTest {
         assertThrows(MediaException::class.java) { engine.openLink("magnet:?xt=urn:btih:zzz") }
         assertThrows(MediaException::class.java) { engine.openFile("not a torrent".toByteArray()) }
         engine.allowDownloading(false)
-        val torrent = engine.openFile(contents)
+        engine.openFile(contents).let { known ->
+            val stream = known.stream(known.files!!.single { it.name == "Night Harbour.mkv" })
+            Thread.sleep(1000)
+            assertEquals(0.0, stream.progress, 0.0)
+            engine.close(known.id)
+            File(work, "phone/${known.id}").deleteRecursively()
+        }
+
+        // Only finding out what is inside goes ahead.
+        val torrent = engine.openLink(link)
+        waitFor("the list of files") { torrent.files != null }
         val stream = torrent.stream(torrent.files!!.single { it.name == "Night Harbour.mkv" })
         Thread.sleep(2000)
-        assertEquals(0.0, stream.progress, 0.0)
+        val before = stream.progress
+        assertTrue("$before got through", before < 0.05)
+        engine.makeException(torrent.id, true)
+        waitFor("the one that was let through") { stream.progress > before + 0.02 }
+        engine.makeException(torrent.id, false)
+        Thread.sleep(1500)
+        val stopped = stream.progress
+        Thread.sleep(1500)
+        assertEquals("stops again", stopped, stream.progress, 0.02)
+        engine.networkChanged()
         engine.allowDownloading(true)
         assertEquals(torrent.id, engine.openLink(link).id)
+        waitFor("the download") { stream.progress > stopped + 0.05 }
         engine.close(torrent.id)
         engine.openLink(link).let { again ->
             waitFor("files") { again.files != null }
