@@ -317,21 +317,21 @@ class SwarmTest {
         assertFalse(File(work, "phone/${torrent.id}/data").exists())
     }
 
-    @Test fun `gets more straight away after everything asked for has arrived`() {
-        val originals = (1..4).map { n -> File(shared, "$n.mp3").apply { writeBytes(Random(n).nextBytes(100_000)) } }
+    @Test fun `gets more soon after everything asked for has arrived`() {
+        val originals = (1..5).map { n -> File(shared, "$n.mp3").apply { writeBytes(Random(n).nextBytes(100_000)) } }
         val (link, _) = share(bytesPerSecond = 20_000_000, pieceSize = 64 * 1024)
         val torrent = engine().openLink(link)
         waitFor("the list of files") { torrent.files != null }
-        val files = TorrentFile.inOrder(torrent.files!!)
-        torrent.stream(files[0]).let { it.bytes(0, it.size.toInt()) }
-        // Whoever shares it has hung up by now, as when someone takes their time choosing.
-        waitFor("them to hang up") { torrent.figures().peers == 0 }
-        Thread.sleep(1500)
-        val begun = System.nanoTime()
-        assertArrayEquals(originals[3].readBytes(), torrent.stream(files[3]).let { it.bytes(0, it.size.toInt()) })
-        val took = (System.nanoTime() - begun) / 1e9
-        println("more took %.1f s".format(took))
-        assertTrue("$took s", took < 7)
+        TorrentFile.inOrder(torrent.files!!).forEachIndexed { n, file ->
+            // Whoever shares it often hangs up when there is nothing more to send, as when someone takes their time choosing.
+            Thread.sleep(700L * n)
+            val alone = torrent.figures().peers == 0
+            val begun = System.nanoTime()
+            assertArrayEquals(originals[n].readBytes(), torrent.stream(file).let { it.bytes(0, it.size.toInt()) })
+            val took = (System.nanoTime() - begun) / 1e9
+            println("more took %.1f s%s".format(took, if (alone) " after they hung up" else ""))
+            assertTrue("$took s", took < 7)
+        }
     }
 
     @Test fun `fetches many small files without pausing between them`() {

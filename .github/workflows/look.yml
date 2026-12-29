@@ -20,7 +20,7 @@ jobs:
           sudo apt-get install -y -qq libavformat-dev libavcodec-dev libavutil-dev; mkdir -p /tmp/native
           cc -O2 native/mediaprobe.c -o /tmp/mediaprobe $(pkg-config --cflags --libs libavformat libavcodec libavutil)
           cc -O2 -fPIC -shared native/piecememory.c -o /tmp/native/libpiecememory.so -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux"
-          TORRENTCAST_FFMPEG=/usr/bin/ffmpeg TORRENTCAST_PROBE=/tmp/mediaprobe TORRENTCAST_NATIVE=/tmp/native gradle --no-daemon :torrent:test -i 2>&1 > /tmp/t.log || true; grep -A6 -E ' took |FAILED|BUILD|^e:' /tmp/t.log | cut -c1-300 | tail -90
+          TORRENTCAST_FFMPEG=/usr/bin/ffmpeg TORRENTCAST_PROBE=/tmp/mediaprobe TORRENTCAST_NATIVE=/tmp/native gradle --no-daemon :torrent:test -i 2>&1 > /tmp/t.log || true; for i in 1 2 3 4 5 6; do TORRENTCAST_NATIVE=/tmp/native gradle --no-daemon :torrent:test --tests '*fetches many*' --tests '*gets more*' --rerun -i 2>/dev/null | grep -E ' took |FAILED|Error:' || true; done; grep -A6 -E ' took |FAILED|BUILD|^e:' /tmp/t.log | cut -c1-300 | tail -90
           true || gradle 2>&1 | grep -vE '^$|UP-TO-DATE' | tail -40
           TORRENTCAST_ABIS=x86_64 gradle --no-daemon -q :app:assembleDebug :app:assembleDebugAndroidTest
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules

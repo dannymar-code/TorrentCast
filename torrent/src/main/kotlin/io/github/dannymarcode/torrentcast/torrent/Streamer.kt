@@ -111,7 +111,8 @@ class Streamer(private val pieces: Pieces) {
         newestFirst.forEach { soonest += window(it.file, it.at) }
         soonest.removeAll { here[it] }
         // Only while the same file is the main one. Something being watched shouldn't have to share.
-        queue?.takeIf { it.first === video }?.second?.forEach { file ->
+        val after = queue?.takeIf { it.first === video }?.second.orEmpty().filter { here.nextClearBit(it.firstPiece) <= it.lastPiece }
+        after.forEach { file ->
             var next = here.nextClearBit(file.firstPiece)
             while (next <= file.lastPiece && soonest.size < MOST_AT_ONCE) {
                 soonest += next
@@ -126,9 +127,11 @@ class Streamer(private val pieces: Pieces) {
             val next = here.nextClearBit(playhead)
             val skipped = here.nextClearBit(video.firstPiece)
             when {
-                next <= video.lastPiece -> next..video.lastPiece
+                // One after another, or they would all be nearly done for a long time.
+                next <= video.lastPiece -> next..max(video.lastPiece, after.maxOfOrNull { it.lastPiece } ?: 0)
                 // Everything from here to the end has arrived, so fill in what was jumped over.
                 skipped <= video.lastPiece -> skipped..video.lastPiece
+                after.isNotEmpty() -> after.minOf { here.nextClearBit(it.firstPiece) }..after.maxOf { it.lastPiece }
                 else -> IntRange.EMPTY
             }
         }

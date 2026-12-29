@@ -183,6 +183,7 @@ class StreamerTest {
         small.queue(others)
         assertEquals("the main one first", listOf(0, 2, 1), client.soonest.take(3))
         assertEquals(listOf(10, 11, 20, 21, 30, 31, 40, 41, 50, 51), client.soonest.drop(3))
+        assertEquals("in order to the last of them", 0..51, client.onwards)
         repeat(13) { client.next()!!.let { client.arrived += it; small.arrived(it) } }
         assertTrue(first.isComplete && others.all { it.isComplete })
 
