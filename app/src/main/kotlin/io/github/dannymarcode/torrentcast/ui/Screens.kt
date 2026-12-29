@@ -359,7 +359,13 @@ fun SelectionDetails(selection: Selection, state: PlayerState, download: Downloa
             info == null -> {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
-                    Text(if (selection.video.torrentId == null) "Checking the file" else "Downloading the beginning")
+                    Text(
+                        when {
+                            selection.video.torrentId == null -> "Checking the file"
+                            download?.needsWifi == true -> "Waiting to download the beginning"
+                            else -> "Downloading the beginning"
+                        },
+                    )
                 }
                 DownloadLine(download) { actions.useMobileData(selection.video.uri) }
                 if (selection.video.torrentId != null) {
