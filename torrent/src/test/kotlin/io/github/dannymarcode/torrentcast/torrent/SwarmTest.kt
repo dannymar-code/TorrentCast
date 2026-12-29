@@ -317,6 +317,70 @@ class SwarmTest {
         assertFalse(File(work, "phone/${torrent.id}/data").exists())
     }
 
+    @Test fun `gets more soon after everything asked for has arrived`() {
+        val originals = (1..5).map { n -> File(shared, "$n.mp3").apply { writeBytes(Random(n).nextBytes(100_000)) } }
+        val (link, _) = share(bytesPerSecond = 20_000_000, pieceSize = 64 * 1024)
+        val torrent = engine().openLink(link)
+        waitFor("the list of files") { torrent.files != null }
+        TorrentFile.inOrder(torrent.files!!).forEachIndexed { n, file ->
+            // Whoever shares it often hangs up when there is nothing more to send, as when someone takes their time choosing.
+            Thread.sleep(700L * n)
+            val alone = torrent.figures().peers == 0
+            val begun = System.nanoTime()
+            assertArrayEquals(originals[n].readBytes(), torrent.stream(file).let { it.bytes(0, it.size.toInt()) })
+            val took = (System.nanoTime() - begun) / 1e9
+            println("more took %.1f s%s".format(took, if (alone) " after they hung up" else ""))
+            assertTrue("$took s", took < 7)
+        }
+    }
+
+    @Test fun `can want a file while a piece it shares with another has half arrived`() {
+        val originals = (1..12).map { n -> File(shared, "%02d.txt".format(n)).apply { writeBytes(Random(n).nextBytes(200_000)) } }
+        val (link, _) = share(bytesPerSecond = 400_000, pieceSize = 1024 * 1024)
+        val torrent = engine().openLink(link)
+        waitFor("the list of files") { torrent.files != null }
+        val streams = TorrentFile.inOrder(torrent.files!!).map { file -> torrent.stream(file).also { Thread.sleep(400) } }
+        streams.zip(originals).forEach { (stream, original) ->
+            assertArrayEquals(original.name, original.readBytes(), stream.bytes(0, stream.size.toInt()))
+        }
+    }
+
+    @Test fun `finishes files one after another when it is slow`() {
+        for (n in 1..8) File(shared, "$n.flac").writeBytes(Random(n).nextBytes(700_000 + n))
+        val (link, _) = share(bytesPerSecond = 500_000, pieceSize = 128 * 1024)
+        val torrent = engine().openLink(link)
+        waitFor("the list of files") { torrent.files != null }
+        val files = TorrentFile.inOrder(torrent.files!!)
+        val stream = torrent.stream(files[0])
+        torrent.queue(files.drop(1))
+        waitFor("the first") { stream.isComplete }
+        val others = files.drop(1).map { torrent.stream(it, main = false).progress }
+        println("the others took ${others.map { "%.2f".format(it) }}")
+        assertTrue("$others", others.average() < 0.6)
+        waitFor("the rest") { files.all { torrent.stream(it, main = false).isComplete } }
+    }
+
+    @Test fun `fetches many small files without pausing between them`() {
+        val originals = (1..60).associate { n ->
+            val file = File(shared, "Disc ${n % 3}/$n.mp3").apply { parentFile.mkdirs() }
+            file.writeBytes(Random(n).nextBytes(150_000 + n))
+            file.name to file
+        }
+        val (link, _) = share(bytesPerSecond = 20_000_000, pieceSize = 64 * 1024)
+        val torrent = engine().openLink(link)
+        waitFor("the list of files") { torrent.files != null }
+        val files = TorrentFile.inOrder(torrent.files!!)
+        val begun = System.nanoTime()
+        files.forEachIndexed { n, file ->
+            val stream = torrent.stream(file)
+            torrent.queue(files.drop(n + 1).take(40))
+            assertArrayEquals(file.name, originals.getValue(file.name).readBytes(), stream.bytes(0, stream.size.toInt()))
+        }
+        val took = (System.nanoTime() - begun) / 1e9
+        println("60 files took %.1f s".format(took))
+        assertTrue("$took s for 9 MB", took < 12)
+    }
+
     @Test fun `pauses away from Wi-Fi and says when a link is bad`() {
         makeFiles()
         val (link, contents) = share(bytesPerSecond = 3_000_000)

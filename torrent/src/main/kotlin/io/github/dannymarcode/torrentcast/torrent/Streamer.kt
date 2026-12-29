@@ -49,6 +49,9 @@ class Streamer(private val pieces: Pieces) {
     /** The video. Everything else, such as a subtitle file, is only fetched when it is read. */
     private var main: StreamedFile? = null
 
+    /** What to get after a certain main file. */
+    private var queue: Pair<StreamedFile, List<StreamedFile>>? = null
+
     /** The most recently used pieces, because one reader takes many small bites out of each. */
     private val recent = LinkedHashMap<Int, ByteArray>(16, 0.75f, true)
     private val loading = Any()
@@ -65,6 +68,15 @@ class Streamer(private val pieces: Pieces) {
     fun watch(file: StreamedFile) = lock.withLock {
         if (main === file) return
         main = file
+        plan()
+    }
+
+    /**
+     * Files that are wanted after the main one. Saying so early matters when they are small,
+     * as asking for one at a time would leave the connection idle in between.
+     */
+    fun queue(files: List<StreamedFile>) = lock.withLock {
+        queue = main?.let { it to files }
         plan()
     }
 
@@ -98,6 +110,9 @@ class Streamer(private val pieces: Pieces) {
         }
         newestFirst.forEach { soonest += window(it.file, it.at) }
         soonest.removeAll { here[it] }
+        // Only while the same file is the main one, as something being watched shouldn't have to share. They aren't
+        // hurried along: the client would keep putting them in front of the main one, and never finish it.
+        val after = queue?.takeIf { it.first === video }?.second.orEmpty().filter { here.nextClearBit(it.firstPiece) <= it.lastPiece }
 
         val onwards = if (video == null) {
             IntRange.EMPTY
@@ -106,9 +121,11 @@ class Streamer(private val pieces: Pieces) {
             val next = here.nextClearBit(playhead)
             val skipped = here.nextClearBit(video.firstPiece)
             when {
-                next <= video.lastPiece -> next..video.lastPiece
+                // One after another, or they would all be nearly done for a long time.
+                next <= video.lastPiece -> next..max(video.lastPiece, after.maxOfOrNull { it.lastPiece } ?: 0)
                 // Everything from here to the end has arrived, so fill in what was jumped over.
                 skipped <= video.lastPiece -> skipped..video.lastPiece
+                after.isNotEmpty() -> after.minOf { here.nextClearBit(it.firstPiece) }..after.maxOf { it.lastPiece }
                 else -> IntRange.EMPTY
             }
         }

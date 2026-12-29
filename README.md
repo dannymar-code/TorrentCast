@@ -1,6 +1,6 @@
 # TorrentCast
 
-An ad-free Android app that plays a magnet link on your Chromecast while it downloads.
+An ad-free Android app that plays a magnet link on your Chromecast while it downloads. It can also download any other kind of file from a torrent to your phone.
 
 It is built on [Relay](https://github.com/dannymar-code/Relay), so it can also cast the videos already on your phone, in more or less any format.
 
@@ -12,7 +12,18 @@ It is built on [Relay](https://github.com/dannymar-code/Relay), so it can also c
 2. Pick a video if there are several.
 3. Choose your TV. It starts once there is a short head start. Tapping outside while it loads moves it to a bar at the bottom, where it carries on.
 
-**Download to this phone** keeps a video instead. It goes to `Movies/TorrentCast`, shows up under *On this phone*, and can be cast from there whenever you like. Downloads run one after another, carry on in the background, and give way to whatever you're watching. (Android 10 or later.)
+**Download to this phone** keeps a video instead, to cast whenever you like. **Choose files to download** lists everything in a torrent, so you can tick music, documents, subtitles or anything else. Torrents without any video go straight to that list.
+
+The *Downloads* page shows what is on its way and everything you've kept, with ways to open, share and delete it. Downloads run one after another, carry on in the background, and give way to whatever you're watching. (Android 10 or later.)
+
+| Kind of file | Where it goes |
+| --- | --- |
+| Videos | `Movies/TorrentCast` |
+| Music | `Music/TorrentCast`, in a folder for each torrent |
+| Subtitles | Beside the videos (among the downloads on Android 10) |
+| Everything else | `Download/TorrentCast`, in a folder for each torrent |
+
+Programs, such as `.apk` and `.exe` files, are a common way to spread viruses. They're marked, are never ticked for you, and TorrentCast doesn't open them.
 
 Pause and Stop are in the bar at the bottom, on the torrent in the list and in the notification. For a series, the list of episodes shows what you've watched and what's next, and you can tick episodes yourself.
 
@@ -26,13 +37,14 @@ Torrents normally arrive in a jumbled order. TorrentCast asks for the beginning 
 
 The converter and the TV read the video through a small web server in the app. If they get to a part that hasn't arrived, they are made to wait for it.
 
-- It only downloads over Wi-Fi, unless you tap **Use mobile data** for a particular video.
+- It only downloads over Wi-Fi, unless you tap **Use mobile data** for a particular video or download.
 - It downloads and shares only while a video is open or playing.
 - What you only watch is temporary. It is deleted as soon as you stop, open something else instead, or next open the app. Coming back later downloads again from where you stopped.
 - If the download can't keep up, it waits for more and carries on from the same place.
 
 ## Known limits
 
+- It can't cast music. Downloaded music opens in your music app, which may be able to.
 - Text subtitles inside a video can be chosen only once all of it has downloaded. Separate subtitle files in the torrent, or on your phone, work straight away.
 - To let a slow download get ahead, start it and pause. Stopping it throws away what has arrived.
 - HDR videos look washed out, and 4K files are scaled to 1080p, which only fast phones can do in real time.

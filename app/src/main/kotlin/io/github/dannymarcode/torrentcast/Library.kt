@@ -20,6 +20,8 @@ data class Video(
     val folder: String = "",
     /** Subtitle files that came along with it in a torrent. */
     val subtitles: List<Subtitles.External> = emptyList(),
+    /** How many other files its torrent has. */
+    val others: Int = 0,
 ) {
     val title: String get() = fileName.substringBeforeLast('.')
 }

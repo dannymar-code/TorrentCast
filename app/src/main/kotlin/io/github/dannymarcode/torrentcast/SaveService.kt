@@ -19,6 +19,7 @@ import io.github.dannymarcode.torrentcast.ui.describe
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /** Keeps downloads going while the app is out of sight, and shows how they are doing. */
@@ -44,15 +45,17 @@ class SaveService : Service() {
         newest = startId
         val saves = saves
         ServiceCompat.startForeground(
-            this, ONGOING, notification(saves.state.value.firstOrNull { it.isActive }), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+            this, ONGOING, notification(saves.state.value), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
         )
-        if (intent?.action == ACTION_PAUSE) saves.state.value.filter { it.isActive }.forEach(saves::pause)
+        if (intent?.action == ACTION_PAUSE) saves.pause(saves.state.value.filter { it.isActive })
         if (!wake.isHeld) wake.acquire(24 * 60 * 60 * 1000L)
         if (!wifi.isHeld) wifi.acquire()
         if (watching == null) watching = scope.launch {
             saves.state.collect { all ->
-                val now = all.firstOrNull { it.state == SaveState.DOWNLOADING || it.state == SaveState.COPYING } ?: all.firstOrNull { it.isActive }
-                if (now == null) stopSelf(newest) else getSystemService(NotificationManager::class.java).notify(ONGOING, notification(now))
+                if (all.none { it.isActive }) stopSelf(newest)
+                else getSystemService(NotificationManager::class.java).notify(ONGOING, notification(all))
+                // Android drops updates that come too often, and the last one matters.
+                delay(500)
             }
         }
         if (saves.state.value.none { it.isActive }) stopSelf(startId)
@@ -66,15 +69,17 @@ class SaveService : Service() {
         super.onDestroy()
     }
 
-    private fun notification(save: Save?): Notification {
+    private fun notification(all: List<Save>): Notification {
+        val groups = SaveGroup.of(all).filter { it.isActive }
+        val group = groups.firstOrNull { it.current?.state != SaveState.WAITING } ?: groups.firstOrNull()
         val pause = PendingIntent.getService(
             this, 0, Intent(this, SaveService::class.java).setAction(ACTION_PAUSE), PendingIntent.FLAG_IMMUTABLE,
         )
         return NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_download)
-            .setContentTitle(save?.title ?: "Downloading")
-            .setContentText(save?.let(::describe).orEmpty())
-            .setProgress(100, ((save?.progress ?: 0.0) * 100).toInt(), save == null || save.state != SaveState.DOWNLOADING)
+            .setContentTitle(group?.title ?: "Downloading")
+            .setContentText(group?.let(::describe).orEmpty())
+            .setProgress(100, ((group?.progress ?: 0.0) * 100).toInt(), group == null || group.files.size == 1 && group.current?.state != SaveState.DOWNLOADING)
             .setContentIntent(openApp(this))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -94,13 +99,14 @@ class SaveService : Service() {
                 .onFailure { Log.w("TorrentCast", "couldn't start the download service", it) }
         }
 
-        fun announce(context: Context, save: Save) {
+        fun announce(context: Context, group: SaveGroup) {
             makeChannel(context)
             val done = NotificationCompat.Builder(context, CHANNEL)
-                .setSmallIcon(R.drawable.ic_download).setContentTitle(save.title).setContentText("Downloaded. It's under On this phone.")
+                .setSmallIcon(R.drawable.ic_download).setContentTitle(group.title)
+                .setContentText(if (group.files.size == 1) "Downloaded. It's under Downloads." else "${group.files.size} files downloaded. They're under Downloads.")
                 .setContentIntent(openApp(context)).setAutoCancel(true).build()
             // Does nothing if notifications aren't allowed.
-            runCatching { context.getSystemService(NotificationManager::class.java).notify(save.uri.toString(), 3, done) }
+            runCatching { context.getSystemService(NotificationManager::class.java).notify(group.torrentId, 3, done) }
         }
 
         private fun openApp(context: Context) =

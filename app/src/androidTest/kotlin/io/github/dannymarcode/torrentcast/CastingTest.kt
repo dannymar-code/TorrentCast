@@ -2,6 +2,7 @@ package io.github.dannymarcode.torrentcast
 
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.util.Log
@@ -150,8 +151,8 @@ class CastingTest {
         onMain { player.disconnected() }
         // Leave nothing downloaded for the next test to trip over.
         onMain { context.torrents.dismiss() }
-        onMain { context.saves.state.value.forEach(context.saves::cancel) }
-        kept().forEach { context.contentResolver.delete(it.uri, null, null) }
+        onMain { context.saves.cancel(context.saves.state.value) }
+        assertNull(Downloads.delete(context, Downloads.list(context)))
         waitForTorrents("everything to be closed") { it.download == null && it.browsing == null }
         val end = System.currentTimeMillis() + 20_000
         while (File(context.filesDir, "torrents").listFiles().orEmpty().any { it.isDirectory } && System.currentTimeMillis() < end) {
@@ -245,7 +246,7 @@ class CastingTest {
         for (asset in assets) {
             // "asset=name" shares it under another name.
             val name = asset.substringAfter('=')
-            instrumentation.context.assets.open(asset.substringBefore('=')).use { input -> File(home, name).outputStream().use { input.copyTo(it) } }
+            instrumentation.context.assets.open(asset.substringBefore('=')).use { input -> File(home, name).apply { parentFile!!.mkdirs() }.outputStream().use { input.copyTo(it) } }
         }
         File(home, "h264_ac3.srt").writeText("1\n00:00:01,000 --> 00:00:04,000\nHello from beside the film\n")
         val asked = ServerSocket(0).use { it.localPort }
@@ -415,13 +416,13 @@ class CastingTest {
         screenshot("series-saving")
 
         // Stopping and carrying on keeps what has arrived.
-        onMain { saves.pause(saves.state.value.single()) }
+        onMain { saves.pause(saves.state.value) }
         val id = video.torrentId!!
         Thread.sleep(3000)
         assertNull("closed while paused", torrents.figures(video.uri).takeIf { it.peers > 0 })
         assertTrue("still there", File(context.filesDir, "torrents/$id/data").walk().any { it.isFile })
         val before = saves.state.value.single().progress
-        onMain { saves.resume(saves.state.value.single()) }
+        onMain { saves.resume(saves.state.value) }
         waitForSaves("it to start again") { it.isEmpty() || it.single().state == SaveState.DOWNLOADING && it.single().peers > 0 }
         assertTrue("went on from $before", (saves.state.value.singleOrNull()?.progress ?: 1.0) >= before - 0.05)
 
@@ -515,18 +516,179 @@ class CastingTest {
         assertEquals(listOf("Show.S01E02.mp4"), kept().map { it.fileName })
     }
 
+    private fun original(asset: String) = instrumentation.context.assets.open(asset).use { it.readBytes() }
+
+    private fun saved(file: Downloaded) = context.contentResolver.openInputStream(file.uri)!!.use { it.readBytes() }
+
+    @Test fun downloadsAnyKindOfFile() {
+        val songs = (1..9).map { "song.mp3=CD 1/0$it Song.mp3" } + (1..9).map { "song.flac=CD 2/0$it Song.flac" }
+        val others = arrayOf("picture.jpg=cover.jpg", "picture.jpg=notes.pdf", "picture.jpg=README", "picture.jpg=player.apk", "picture.jpg=odd.xyz")
+        share(3_000_000, *songs.toTypedArray(), *others) { link ->
+            val torrents = context.torrents
+            onMain { torrents.openText(link) }
+            val found = waitForTorrents("the list of files") { it.browsing?.files?.isNotEmpty() == true }.browsing!!
+            assertTrue("straight to the files, as there are no videos", found.picking)
+            assertEquals(24, found.files.size)
+            Thread.sleep(1500)
+            screenshot("series-files")
+            tapOn("Everything except programs")
+            assertEquals(23, torrents.state.value.browsing!!.picked.size)
+            tapOn("odd.xyz")
+            assertEquals(22, torrents.state.value.browsing!!.picked.size)
+            screenshot("series-filesticked")
+            tapWhatStartsWith("Download 22 files")
+            assertNull(torrents.state.value.browsing)
+            waitForSaves("some of it") { list -> list.isEmpty() || list.any { it.isDone } }
+            screenshot("series-filessaving")
+            val begun = System.currentTimeMillis()
+            waitForSaves("all of it") { it.isEmpty() }
+            Log.i("TorrentCastTest", "the rest of 22 files took ${System.currentTimeMillis() - begun} ms")
+
+            val files = Downloads.list(context)
+            assertEquals(files.toString(), 22, files.size)
+            val byName = files.associateBy { "${it.folder}/${it.fileName}" }
+            val song = byName.getValue("Harbour Nights/CD 1/03 Song.mp3")
+            assertTrue("$song", "/audio/" in song.uri.toString())
+            assertTrue(original("song.mp3").contentEquals(saved(song)))
+            assertTrue(original("song.flac").contentEquals(saved(byName.getValue("Harbour Nights/CD 2/09 Song.flac"))))
+            for (name in listOf("cover.jpg", "notes.pdf", "README")) {
+                assertTrue(name, original("picture.jpg").contentEquals(saved(byName.getValue("Harbour Nights/$name"))))
+            }
+            val subtitles = files.single { it.fileName == "h264_ac3.srt" }
+            assertTrue("Hello from beside" in String(saved(subtitles)))
+            assertEquals("application/pdf", Downloads.openIntent(context, byName.getValue("Harbour Nights/notes.pdf")).type)
+            assertEquals("audio/*", Downloads.shareIntent(context, files.filter { it.fileName.endsWith("Song.mp3") || it.fileName.endsWith(".flac") })
+                .getParcelableExtra<android.content.Intent>(android.content.Intent.EXTRA_INTENT)!!.type)
+            waitUntilCleared(torrents.state.value.saved.single().id)
+            assertTrue(torrents.state.value.saved.single().id in torrents.state.value.withoutVideos)
+
+            // On the screen, tapped as a person would.
+            Thread.sleep(1500)
+            screenshot("series-downloads")
+            tapOn("Harbour Nights")
+            screenshot("series-album")
+            tapOn("Options for 01 Song.mp3")
+            screenshot("series-menu")
+            tapOn("Delete")
+            screenshot("series-delete")
+            tapOn("Delete")
+            waitForDownloads(21)
+            tapOn("Options for Harbour Nights")
+            tapOn("Delete all")
+            tapOn("Delete")
+            // The subtitles went with the videos, on their own.
+            waitForDownloads(if (Build.VERSION.SDK_INT >= 30) 1 else 0)
+        }
+    }
+
+    private fun waitForDownloads(count: Int) {
+        val end = System.currentTimeMillis() + 15_000
+        while (Downloads.list(context).size != count) {
+            check(System.currentTimeMillis() < end) { "Not $count but ${Downloads.list(context)}" }
+            Thread.sleep(200)
+        }
+        Thread.sleep(1500)
+    }
+
+    @Test fun downloadsOtherFilesBesideAVideoAndWarnsAboutPrograms() =
+        share(2_000_000, "plain.mp4=Film.mp4", "song.mp3=Extras/Theme.mp3", "picture.jpg=setup.exe") { link ->
+            val torrents = context.torrents
+            onMain { torrents.openText(link) }
+            // A single video is opened by itself.
+            waitFor("the film to be checked") { it.selection?.info != null || it.selection?.error != null }
+            Thread.sleep(1000)
+            screenshot("series-otherfiles")
+            tapOn("Choose files to download")
+            val found = waitForTorrents("the files") { it.browsing?.files?.isNotEmpty() == true }.browsing!!
+            assertTrue(found.picking)
+            assertNull(player.state.value.selection)
+            assertEquals(listOf("Film.mp4", "h264_ac3.srt", "setup.exe", "Theme.mp3"), found.files.map { it.name })
+            onMain { torrents.pick(found.files.mapTo(HashSet()) { it.index }, true) }
+            Thread.sleep(500)
+            tapWhatStartsWith("Download 4 files")
+            waitForSaves("all of it") { it.isEmpty() }
+            assertEquals(setOf("Film.mp4", "h264_ac3.srt", "setup.exe", "Theme.mp3"), Downloads.list(context).map { it.fileName }.toSet())
+            assertEquals(listOf("Film.mp4"), kept().map { it.fileName })
+            Thread.sleep(1500)
+            screenshot("series-mixed")
+            tapOn("Harbour Nights")
+            tapOn("setup.exe")
+            screenshot("series-warning")
+            tapOn("Leave it")
+            tapOn("Film")
+            waitFor("the downloaded film to be checked") { it.selection?.info != null || it.selection?.error != null }
+            assertNull(player.state.value.selection!!.error)
+            onMain { player.dismissSelection() }
+        }
+
+    @Test fun pausesAndCancelsSeveralFilesTogether() {
+        val songs = (1..20).map { "song.flac=0$it Song.flac" }.toTypedArray()
+        share(400_000, *songs) { link ->
+            val torrents = context.torrents
+            val saves = context.saves
+            onMain { torrents.openText(link) }
+            val found = waitForTorrents("the list of files") { it.browsing?.files?.isNotEmpty() == true }.browsing!!
+            onMain {
+                torrents.pick(found.files.mapTo(HashSet()) { it.index }, true)
+                saves.add(torrents.picked())
+                torrents.dismiss()
+            }
+            waitForSaves("a few") { list -> list.count { it.isDone } >= 2 }
+            onMain { saves.pause(saves.state.value) }
+            Thread.sleep(2500)
+            val done = saves.state.value.count { it.isDone }
+            assertTrue("${saves.state.value}", saves.state.value.all { it.isDone || it.state == SaveState.PAUSED })
+            assertEquals(21, saves.state.value.size)
+            screenshot("series-paused")
+
+            // As after closing the app.
+            val again = SaveList(context).state.value
+            assertEquals(saves.state.value.map { Triple(it.uri, it.state, it.folder) }, again.map { Triple(it.uri, it.state, it.folder) })
+
+            onMain { saves.resume(saves.state.value) }
+            waitForSaves("one more") { list -> list.count { it.isDone } > done }
+            onMain { saves.cancel(saves.state.value) }
+            assertTrue(saves.state.value.isEmpty())
+            Log.i("TorrentCastTest", player.recentActivity().lines().filter { "kept" in it || "keeping" in it }.joinToString("\n"))
+            Thread.sleep(2000)
+            val kept = Downloads.list(context).size
+            assertTrue("$kept were kept", kept in done + 1..15)
+        }
+    }
+
+    @Test fun understandsDownloadsFromOlderVersions() {
+        val store = context.getSharedPreferences("saves", android.content.Context.MODE_PRIVATE)
+        val before = store.getString("list", null)
+        try {
+            store.edit().putString("list", """[{"uri":"torrent://abc/3","fileName":"Show.mkv","title":"Show","size":1000,"paused":true,"progress":0.5}]""").commit()
+            assertEquals(Save(Uri.parse("torrent://abc/3"), "Show.mkv", 1000, SaveState.PAUSED, progress = 0.5), SaveList(context).state.value.single())
+        } finally {
+            store.edit().putString("list", before).commit()
+        }
+        assertEquals("a_b/CD 1", Downloads.clean("a:b/ CD 1./../."))
+    }
+
     private fun everythingIn(node: AccessibilityNodeInfo): List<AccessibilityNodeInfo> =
         listOf(node) + (0 until node.childCount).mapNotNull(node::getChild).flatMap(::everythingIn)
 
     /** Presses whatever says exactly this, in whichever window is in front. */
-    private fun tapOn(text: String) {
+    private fun tapOn(text: String) = tapWhere(text) { it.text?.toString() == text || it.contentDescription?.toString() == text }
+
+    private fun tapWhatStartsWith(text: String) = tapWhere(text) { it.text?.startsWith(text) == true }
+
+    private fun tapWhere(text: String, matches: (AccessibilityNodeInfo) -> Boolean) {
         val end = System.currentTimeMillis() + 20_000
         while (true) {
             // Every match, as a title or another window's copy may say the same without being a button.
-            val node = instrumentation.uiAutomation.rootInActiveWindow?.let(::everythingIn)?.filter { it.text?.toString() == text }
+            val node = instrumentation.uiAutomation.rootInActiveWindow?.let(::everythingIn)?.filter(matches)
                 ?.mapNotNull { found -> generateSequence(found) { it.parent }.take(3).firstOrNull { it.isClickable } }?.firstOrNull()
             if (node?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) return Thread.sleep(1500)
-            check(System.currentTimeMillis() < end) { "Nothing on screen says $text" }
+            // Android can go on handing out how things looked before.
+            if (Build.VERSION.SDK_INT >= 34) instrumentation.uiAutomation.clearCache()
+            check(System.currentTimeMillis() < end) {
+                "Nothing on screen says $text, only " +
+                    instrumentation.uiAutomation.rootInActiveWindow?.let(::everythingIn)?.mapNotNull { it.text ?: it.contentDescription }
+            }
             Thread.sleep(300)
         }
     }

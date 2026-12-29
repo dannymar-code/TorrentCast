@@ -175,6 +175,28 @@ class StreamerTest {
         assertEquals(3..183, client.onwards)
     }
 
+    @Test fun `files in the queue follow the main one`() {
+        val small = Streamer(client)
+        val first = small.file(0, 3L * mega, isMain = true)
+        val others = (1..5).map { small.file(it * 10L * mega, 2L * mega, isMain = false) }
+        assertEquals("not before they're queued", 0..2, client.onwards)
+        small.queue(others)
+        assertEquals("only the main one is urgent", listOf(0, 2, 1), client.soonest)
+        assertEquals("in order to the last of them", 0..51, client.onwards)
+        (0..2).forEach { client.arrived += it; small.arrived(it) }
+        assertTrue(first.isComplete)
+        assertEquals(10..51, client.onwards)
+        (10..11).forEach { client.arrived += it; small.arrived(it) }
+        assertEquals(20..51, client.onwards)
+
+        // Something being watched doesn't share.
+        val watched = small.file(100L * mega, 50L * mega, isMain = true)
+        assertEquals(100..149, client.onwards)
+        small.watch(first)
+        assertEquals(20..51, client.onwards)
+        assertFalse(watched.isComplete)
+    }
+
     private fun waitFor(condition: () -> Boolean) {
         val until = System.nanoTime() + 5_000_000_000
         while (!condition()) {

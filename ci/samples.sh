@@ -20,3 +20,6 @@ ffmpeg -y -loglevel error -f lavfi -i testsrc2=s=640x480 -frames:v 1 "$OUT/pictu
 make minute.mkv 1280x720 60 -c:v libx265 -preset ultrafast -x265-params log-level=none:keyint=240 -pix_fmt yuv420p10le -c:a ac3 -b:a 128k
 ffmpeg -y -loglevel error -stream_loop 29 -i "$OUT/minute.mkv" -c copy "$OUT/long_hevc.mkv"
 rm "$OUT/minute.mkv"
+# About 300 KB and 700 KB, like short songs.
+ffmpeg -y -loglevel error -f lavfi -i "anoisesrc=d=20:c=pink:a=0.3" -ac 2 -c:a libmp3lame -b:a 128k -metadata title=Song "$OUT/song.mp3"
+ffmpeg -y -loglevel error -f lavfi -i "anoisesrc=d=8:c=pink:a=0.3" -ac 1 -c:a flac "$OUT/song.flac"
