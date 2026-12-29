@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -432,6 +433,55 @@ class CastingTest {
         onMain { player.stop() }
     }
 
+    /** Turns the emulator's Wi-Fi off, which leaves it on its pretend mobile network. */
+    @Test fun usesMobileDataOnlyWhenAllowed() = share(1_000_000, "h264_ac3.mkv=Show.S01E01.mkv", "plain.mp4=Show.S01E02.mp4") { link ->
+        val torrents = context.torrents
+        val waitForNetwork = { wifi: Boolean ->
+            val end = System.currentTimeMillis() + 60_000
+            while (torrents.onWifi != wifi) {
+                check(System.currentTimeMillis() < end) { "Wi-Fi didn't go ${if (wifi) "on" else "off"}" }
+                Thread.sleep(200)
+            }
+        }
+        try {
+            instrumentation.uiAutomation.executeShellCommand("svc wifi disable").close()
+            waitForNetwork(false)
+            // Seeing what's inside is allowed.
+            onMain { torrents.openText(link) }
+            val videos = waitForTorrents("the list of videos") { it.browsing?.videos != null }.browsing!!.videos!!
+            onMain { torrents.choose(videos[0]) }
+            waitForTorrents("it to stop for Wi-Fi") { it.download?.needsWifi == true }
+            screenshot("series-mobile")
+            val video = player.state.value.selection!!.video
+            onMain {
+                context.saves.add(video)
+                player.dismissSelection()
+            }
+            waitForSaves("it to stop for Wi-Fi") { it.single().needsWifi }
+            Thread.sleep(3000)
+            assertTrue("${context.saves.state.value}", context.saves.state.value.single().progress < 0.1)
+            screenshot("series-mobilesave")
+
+            tapOn("Use mobile data")
+            screenshot("series-mobileask")
+            assertTrue("asking isn't a yes", context.saves.state.value.single().needsWifi)
+            tapOn("Use mobile data")
+            waitForSaves("mobile data") { it.isEmpty() || it.single().message?.contains("mobile data") == true && it.single().progress > 0.2 }
+            waitForSaves("all of it") { it.isEmpty() }
+            assertEquals(listOf("Show.S01E01.mkv"), kept().map { it.fileName })
+
+            // The next one has to ask for itself.
+            onMain { context.saves.add(video.copy(uri = Uri.parse("torrent://${video.torrentId}/${videos[1].index}"), fileName = videos[1].name, size = videos[1].size)) }
+            waitForSaves("the next to stop for Wi-Fi") { it.single().needsWifi }
+            instrumentation.uiAutomation.executeShellCommand("svc wifi enable").close()
+            waitForNetwork(true)
+            waitForSaves("the next to go on by itself") { it.isEmpty() }
+        } finally {
+            instrumentation.uiAutomation.executeShellCommand("svc wifi enable").close()
+            waitForNetwork(true)
+        }
+    }
+
     @Test fun downloadsWaitForWhatIsBeingWatched() = share(1_500_000, "long_hevc.mkv=Show.S01E01.mkv", "plain.mp4=Show.S01E02.mp4") { link ->
         val torrents = context.torrents
         onMain { torrents.openText(link) }
@@ -452,6 +502,18 @@ class CastingTest {
         onMain { player.stop() }
         waitForSaves("its turn") { it.isEmpty() }
         assertEquals(listOf("Show.S01E02.mp4"), kept().map { it.fileName })
+    }
+
+    /** Presses whatever says exactly this, in whichever window is in front. */
+    private fun tapOn(text: String) {
+        val end = System.currentTimeMillis() + 20_000
+        while (true) {
+            var node = instrumentation.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(text)?.firstOrNull { it.text?.toString() == text }
+            while (node != null && !node.isClickable) node = node.parent
+            if (node?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) return Thread.sleep(1500)
+            check(System.currentTimeMillis() < end) { "Nothing on screen says $text" }
+            Thread.sleep(300)
+        }
     }
 
     private fun onScreen(command: String) {

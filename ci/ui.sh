@@ -48,3 +48,11 @@ tap() {
         sed -E 's/.*bounds="\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\]".*/\1 \2 \3 \4/')
     adb shell input tap $(((a + c) / 2)) $(((b + d) / 2))
 }
+
+# Has Android look for new videos. Its database is sometimes locked just after starting up.
+scan_videos() {
+    for _ in 1 2 3 4 5 6; do
+        adb shell content call --method scan_volume --uri content://media --arg external_primary 2>&1 | grep -q 'Error' || return 0
+        sleep 5
+    done
+}

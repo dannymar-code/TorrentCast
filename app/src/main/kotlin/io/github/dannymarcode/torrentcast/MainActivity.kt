@@ -110,6 +110,7 @@ class MainActivity : AppCompatActivity() {
                     if (player.state.value.selection?.video == video) player.dismissSelection()
                 }
             },
+            useMobileData = torrents::allowMobileData,
             pauseSave = saves::pause,
             resumeSave = saves::resume,
             cancelSave = saves::cancel,
@@ -186,7 +187,8 @@ class MainActivity : AppCompatActivity() {
         refreshJob?.cancel()
         refreshJob = lifecycleScope.launch {
             delay(waitMs)
-            videos = withContext(Dispatchers.IO) { runCatching { Library.videos(this@MainActivity) }.getOrDefault(emptyList()) }
+            // If Android is too busy to answer, what was there a moment ago is better than nothing.
+            videos = withContext(Dispatchers.IO) { runCatching { Library.videos(this@MainActivity) }.getOrNull() } ?: videos.orEmpty()
         }
     }
 

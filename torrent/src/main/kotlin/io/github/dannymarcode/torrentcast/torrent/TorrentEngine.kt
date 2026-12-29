@@ -65,7 +65,7 @@ class TorrentEngine(
     private val timer = Executors.newSingleThreadScheduledExecutor { Thread(it, "torrents").apply { isDaemon = true } }
     private var shutdown: ScheduledFuture<*>? = null
     private val stateFile = File(folder, "client.state")
-    private var mayDownload = true
+    @Volatile private var mayDownload = true
 
     init {
         folder.mkdirs()
@@ -117,14 +117,34 @@ class TorrentEngine(
         if (allowed == mayDownload) return
         mayDownload = allowed
         log.add(if (allowed) "torrents may download" else "torrents paused, not on Wi-Fi")
-        open.values.forEach { it.setPaused(!allowed || it.id in held) }
+        if (allowed) excepted.clear()
+        open.values.forEach { it.settle() }
     }
 
-    private val held = mutableSetOf<String>()
+    /** Torrents that are waiting for another. */
+    private val held = ConcurrentHashMap.newKeySet<String>()
+
+    /** Torrents that may download even when others may not. */
+    private val excepted = ConcurrentHashMap.newKeySet<String>()
+
+    private fun mayRun(id: String) = (mayDownload || id in excepted) && id !in held
+
+    /** Finding out what is in a torrent takes next to nothing, so that is always allowed. */
+    private fun shouldRun(id: String, filesKnown: Boolean) = mayRun(id) || !filesKnown && id !in held
 
     /** Makes one torrent wait, to leave the network to another. */
     @Synchronized fun hold(id: String, hold: Boolean) {
-        if (if (hold) held.add(id) else held.remove(id)) open[id]?.setPaused(hold || !mayDownload)
+        if (if (hold) held.add(id) else held.remove(id)) open[id]?.settle()
+    }
+
+    /** Lets one torrent download although [allowDownloading] says no. Forgotten once it says yes, or the torrent is closed. */
+    @Synchronized fun makeException(id: String, allowed: Boolean) {
+        if (if (allowed) !mayDownload && excepted.add(id) else excepted.remove(id)) open[id]?.settle()
+    }
+
+    /** To be called when the phone moves to another network, because connections belong to the one they were made on. */
+    @Synchronized fun networkChanged() {
+        if (session.isRunning) session.reopenNetworkSockets()
     }
 
     @Synchronized private fun add(asked: AddTorrentParams, name: String?): Torrent {
@@ -146,7 +166,7 @@ class TorrentEngine(
         params.flags = params.flags
             .or_(TorrentFlags.SEQUENTIAL_DOWNLOAD)
             .and_(TorrentFlags.AUTO_MANAGED.inv())
-            .let { if (mayDownload && id !in held) it.and_(TorrentFlags.PAUSED.inv()) else it.or_(TorrentFlags.PAUSED) }
+            .let { if (shouldRun(id, filesKnown = params.torrentInfo != null)) it.and_(TorrentFlags.PAUSED.inv()) else it.or_(TorrentFlags.PAUSED) }
 
         val error = error_code()
         val handle = session.swig().add_torrent(params.swig(), error)
@@ -155,6 +175,7 @@ class TorrentEngine(
         val known = File(home, NAME).takeIf { it.exists() }?.readText()
         return Torrent(id, home, TorrentHandle(handle), known ?: name ?: "Torrent").also {
             open[id] = it
+            it.settle()
             it.lookForFiles()
         }
     }
@@ -213,6 +234,7 @@ class TorrentEngine(
         val torrent = open[id] ?: return
         torrent.finish()
         open.remove(id)
+        excepted.remove(id)
         session.remove(torrent.handle)
         // The client may still be putting its last few pieces away.
         Thread.sleep(300)
@@ -291,6 +313,7 @@ class TorrentEngine(
         internal fun lookForFiles() = synchronized(gate) {
             if (files != null || ended) return@synchronized
             val info = handle.torrentFile()?.takeIf { it.isValid } ?: return@synchronized
+            if (!mayRun(id)) handle.pause()
             val listed = info.files()
             pieceLength = info.pieceLength()
             offsets = (0 until info.numFiles()).map(listed::fileOffset)
@@ -353,8 +376,12 @@ class TorrentEngine(
             Figures(status.numPeers(), status.downloadPayloadRate().toLong())
         }
 
-        internal fun setPaused(paused: Boolean) = synchronized(gate) {
-            if (!ended) if (paused) handle.pause() else handle.resume()
+        /** Runs or pauses, whichever it should be doing now. */
+        internal fun settle() = synchronized(gate) {
+            if (ended) return@synchronized
+            // Someone paying for their data wants next to none of it spent on sharing.
+            handle.uploadLimit = if (mayDownload) -1 else 20_000
+            if (shouldRun(id, filesKnown = files != null)) handle.resume() else handle.pause()
         }
 
         // ---- For the streamer ----

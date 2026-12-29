@@ -2,6 +2,7 @@
 
 package io.github.dannymarcode.torrentcast.ui
 
+import android.net.Uri
 import android.graphics.Bitmap
 import android.os.Build
 import android.util.Size
@@ -134,6 +135,7 @@ class TorrentCastActions(
     val tuck: () -> Unit = {},
     val untuck: () -> Unit = {},
     val keep: (Video) -> Unit = {},
+    val useMobileData: (Uri) -> Unit = {},
     val pauseSave: (Save) -> Unit = {},
     val resumeSave: (Save) -> Unit = {},
     val cancelSave: (Save) -> Unit = {},
@@ -359,7 +361,7 @@ fun SelectionDetails(selection: Selection, state: PlayerState, download: Downloa
                     CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
                     Text(if (selection.video.torrentId == null) "Checking the file" else "Downloading the beginning")
                 }
-                DownloadLine(download)
+                DownloadLine(download) { actions.useMobileData(selection.video.uri) }
                 if (selection.video.torrentId != null) {
                     KeepButton(selection.video, saving, actions)
                     TextButton(actions.dismissSelection, contentPadding = PaddingValues(0.dp)) { Text("Cancel") }
@@ -371,7 +373,7 @@ fun SelectionDetails(selection: Selection, state: PlayerState, download: Downloa
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(facts.joinToString(" · "), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    DownloadLine(download)
+                    DownloadLine(download) { actions.useMobileData(selection.video.uri) }
                     selection.plan?.let { HowItPlays(it, selection.video, state, null, actions) }
                 }
                 TrackPickers(info, selection.video, download, selection.tracks, actions.changeSelection, actions.pickSubtitles)
@@ -488,7 +490,7 @@ private fun OpeningBar(torrents: TorrentsState, selection: Selection?, actions: 
         browsing != null -> browsing.problem ?: if (browsing.videos != null) "Tap to choose a video" else "Getting the list of files"
         chosen!!.error != null -> chosen.error
         chosen.info != null -> "Ready to play"
-        else -> "Downloading the beginning"
+        else -> torrents.download?.problem ?: "Downloading the beginning"
     }
     Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh) {
         Row(
@@ -538,7 +540,7 @@ fun PlayerPage(
                     status(now, state.device),
                     color = if (now.phase == Phase.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                if (now.phase != Phase.FAILED) DownloadLine(download)
+                if (now.phase != Phase.FAILED) DownloadLine(download) { actions.useMobileData(now.video.uri) }
             }
 
             if (now.phase == Phase.FAILED) {

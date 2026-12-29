@@ -3,6 +3,7 @@ package io.github.dannymarcode.torrentcast.ui
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -147,6 +148,7 @@ fun SaveRow(save: Save, actions: TorrentCastActions) {
                 describe(save), style = MaterialTheme.typography.bodyMedium,
                 color = if (save.state == SaveState.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (save.needsWifi) MobileDataButton(save.missing) { actions.useMobileData(save.uri) }
         }
         if (save.isActive) {
             IconButton({ actions.pauseSave(save) }) { Icon(painterResource(R.drawable.ic_pause), "Pause downloading ${save.title}") }
@@ -258,19 +260,42 @@ private fun Episode(
 
 /** One line on how the download is going. */
 @Composable
-fun DownloadLine(download: Download?) {
+fun DownloadLine(download: Download?, onUseMobileData: () -> Unit) {
     if (download == null) return
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
-    Text(
-        describe(download), style = MaterialTheme.typography.bodyMedium,
-        color = if (download.problem == null) quiet else MaterialTheme.colorScheme.error,
+    Column {
+        Text(
+            describe(download), style = MaterialTheme.typography.bodyMedium,
+            color = if (download.problem == null) quiet else MaterialTheme.colorScheme.error,
+        )
+        if (download.needsWifi) MobileDataButton(download.missing, onUseMobileData)
+    }
+}
+
+/** Offers to carry on without Wi-Fi, once someone has seen what it may cost them. */
+@Composable
+private fun MobileDataButton(missing: Long, onConfirm: () -> Unit) {
+    var asking by remember { mutableStateOf(false) }
+    TextButton({ asking = true }, contentPadding = PaddingValues(0.dp)) { Text("Use mobile data") }
+    if (asking) AlertDialog(
+        onDismissRequest = { asking = false },
+        title = { Text("Use mobile data?") },
+        text = {
+            Text(
+                "There is ${formatSize(missing)} left to download, and all of it could count towards your mobile plan. " +
+                    "This is only for this video.",
+            )
+        },
+        confirmButton = { TextButton({ asking = false; onConfirm() }) { Text("Use mobile data") } },
+        dismissButton = { TextButton({ asking = false }) { Text("Wait for Wi-Fi") } },
     )
 }
 
 fun describe(download: Download): String = when {
     download.problem != null -> download.problem
     download.complete -> "All downloaded"
-    else -> "%d%% downloaded · %s · %s".format(Locale.ROOT, (download.progress * 100).toInt(), speed(download.rate), peers(download.peers))
+    else -> "%d%% downloaded · %s · %s".format(Locale.ROOT, (download.progress * 100).toInt(), speed(download.rate), peers(download.peers)) +
+        if (download.onMobileData) " · mobile data" else ""
 }
 
 private fun speed(rate: Long) = if (rate < 100_000) "${rate / 1000} KB/s" else "%.1f MB/s".format(Locale.ROOT, rate / 1e6)
