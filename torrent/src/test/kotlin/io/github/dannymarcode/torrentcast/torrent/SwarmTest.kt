@@ -317,6 +317,27 @@ class SwarmTest {
         assertFalse(File(work, "phone/${torrent.id}/data").exists())
     }
 
+    @Test fun `fetches many small files without pausing between them`() {
+        val originals = (1..60).associate { n ->
+            val file = File(shared, "Disc ${n % 3}/$n.mp3").apply { parentFile.mkdirs() }
+            file.writeBytes(Random(n).nextBytes(150_000 + n))
+            file.name to file
+        }
+        val (link, _) = share(bytesPerSecond = 20_000_000, pieceSize = 64 * 1024)
+        val torrent = engine().openLink(link)
+        waitFor("the list of files") { torrent.files != null }
+        val files = TorrentFile.inOrder(torrent.files!!)
+        val begun = System.nanoTime()
+        files.forEachIndexed { n, file ->
+            val stream = torrent.stream(file)
+            torrent.queue(files.drop(n + 1).take(40))
+            assertArrayEquals(file.name, originals.getValue(file.name).readBytes(), stream.bytes(0, stream.size.toInt()))
+        }
+        val took = (System.nanoTime() - begun) / 1e9
+        println("60 files took %.1f s".format(took))
+        assertTrue("$took s for 9 MB", took < 12)
+    }
+
     @Test fun `pauses away from Wi-Fi and says when a link is bad`() {
         makeFiles()
         val (link, contents) = share(bytesPerSecond = 3_000_000)

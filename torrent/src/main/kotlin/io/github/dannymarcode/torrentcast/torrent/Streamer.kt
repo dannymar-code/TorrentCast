@@ -49,6 +49,9 @@ class Streamer(private val pieces: Pieces) {
     /** The video. Everything else, such as a subtitle file, is only fetched when it is read. */
     private var main: StreamedFile? = null
 
+    /** What to get along with, or after, a certain main file. */
+    private var queue: Pair<StreamedFile, List<StreamedFile>>? = null
+
     /** The most recently used pieces, because one reader takes many small bites out of each. */
     private val recent = LinkedHashMap<Int, ByteArray>(16, 0.75f, true)
     private val loading = Any()
@@ -65,6 +68,15 @@ class Streamer(private val pieces: Pieces) {
     fun watch(file: StreamedFile) = lock.withLock {
         if (main === file) return
         main = file
+        plan()
+    }
+
+    /**
+     * Files that are wanted after the main one. Getting them ready early matters when they are small,
+     * as asking for one at a time would leave the connection idle in between.
+     */
+    fun queue(files: List<StreamedFile>) = lock.withLock {
+        queue = main?.let { it to files }
         plan()
     }
 
@@ -98,6 +110,14 @@ class Streamer(private val pieces: Pieces) {
         }
         newestFirst.forEach { soonest += window(it.file, it.at) }
         soonest.removeAll { here[it] }
+        // Only while the same file is the main one. Something being watched shouldn't have to share.
+        queue?.takeIf { it.first === video }?.second?.forEach { file ->
+            var next = here.nextClearBit(file.firstPiece)
+            while (next <= file.lastPiece && soonest.size < MOST_AT_ONCE) {
+                soonest += next
+                next = here.nextClearBit(next + 1)
+            }
+        }
 
         val onwards = if (video == null) {
             IntRange.EMPTY

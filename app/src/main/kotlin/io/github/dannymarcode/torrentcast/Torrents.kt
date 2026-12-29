@@ -32,7 +32,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
-/** A torrent that was just opened, until one of its videos is chosen. */
+/** A torrent that was just opened, until something in it is chosen. */
 data class Browsing(
     val title: String,
     /** Null while they aren't known yet. */
@@ -42,6 +42,12 @@ data class Browsing(
     val seen: Map<Int, Seen> = emptyMap(),
     /** File index of the one to watch next. */
     val next: Int? = null,
+    /** Everything in it. */
+    val files: List<TorrentFile> = emptyList(),
+    /** Whether files are being picked to download, rather than a video to watch. */
+    val picking: Boolean = false,
+    /** File indexes of those picked so far. */
+    val picked: Set<Int> = emptySet(),
     val peers: Int = 0,
     /** Set when nobody has answered for a while. */
     val slow: Boolean = false,
@@ -64,6 +70,8 @@ data class TorrentsState(
     val download: Download? = null,
     /** How far each torrent was watched, by its id. */
     val watched: Map<String, Watched> = emptyMap(),
+    /** Ids of torrents without any videos. */
+    val withoutVideos: Set<String> = emptySet(),
     /** Whether what is being opened is carrying on out of the way, instead of in front of everything. */
     val tucked: Boolean = false,
 )
@@ -92,6 +100,8 @@ class Torrents(private val context: Context, private val log: ActivityLog, priva
     private val mutableState = MutableStateFlow(TorrentsState())
     val state: StateFlow<TorrentsState> = mutableState.asStateFlow()
 
+    /** Remembers which torrents have no videos, as their files aren't known until they are opened again. */
+    private val kinds = context.getSharedPreferences("kinds", Context.MODE_PRIVATE)
     private val history = History(context.getSharedPreferences("watched", Context.MODE_PRIVATE))
 
     private lateinit var player: Player
@@ -213,7 +223,8 @@ class Torrents(private val context: Context, private val log: ActivityLog, priva
         scope.launch {
             val saved = withContext(worker) { engine.saved() }
             val watched = saved.mapNotNull { torrent -> history.summary(torrent.id)?.let { torrent.id to it } }.toMap()
-            mutableState.update { it.copy(saved = saved, watched = watched) }
+            val without = saved.map { it.id }.filterTo(HashSet()) { kinds.getBoolean(it, false) }
+            mutableState.update { it.copy(saved = saved, watched = watched, withoutVideos = without) }
         }
     }
 
@@ -247,7 +258,16 @@ class Torrents(private val context: Context, private val log: ActivityLog, priva
 
     private fun complain(problem: String) = mutableState.update { it.copy(browsing = Browsing("Can't open that", problem = problem), tucked = false) }
 
-    private fun open(title: String, opening: () -> TorrentEngine.Torrent) {
+    /** Goes from one of a torrent's videos to all of its files. */
+    fun openFiles(video: Video) {
+        val id = video.torrentId ?: return
+        // Said straight away, so that it isn't closed in between.
+        browsingId = id
+        if (player.state.value.selection?.video?.torrentId == id) player.dismissSelection()
+        open(video.folder, picking = true) { engine.openSaved(id) }
+    }
+
+    private fun open(title: String, picking: Boolean = false, opening: () -> TorrentEngine.Torrent) {
         lookup?.cancel()
         mutableState.update { it.copy(browsing = Browsing(title), tucked = false) }
         lookup = scope.launch {
@@ -259,7 +279,7 @@ class Torrents(private val context: Context, private val log: ActivityLog, priva
                     update { it.copy(title = torrent.name, peers = peers, slow = System.nanoTime() - begun > 45_000_000_000) }
                     delay(300)
                 }
-                show(torrent)
+                show(torrent, picking)
                 tidy()
             } catch (e: CancellationException) {
                 throw e
@@ -272,17 +292,40 @@ class Torrents(private val context: Context, private val log: ActivityLog, priva
         }
     }
 
-    private fun show(torrent: TorrentEngine.Torrent) {
-        val videos = TorrentFile.videos(torrent.files.orEmpty())
-        when (videos.size) {
-            0 -> update { it.copy(title = torrent.name, problem = "There are no videos in this torrent.") }
-            1 -> choose(torrent, videos.single())
+    private fun show(torrent: TorrentEngine.Torrent, picking: Boolean) {
+        val files = TorrentFile.inOrder(torrent.files.orEmpty())
+        val videos = TorrentFile.videos(files)
+        if (videos.isEmpty()) kinds.edit().putBoolean(torrent.id, true).apply()
+        when {
+            videos.isEmpty() && !Saves.isPossible -> update {
+                it.copy(title = torrent.name, problem = "There are no videos in this torrent. Downloading other files needs Android 10 or later.")
+            }
+            videos.size == 1 && !picking -> choose(torrent, videos.single())
             else -> update {
                 it.copy(
-                    title = torrent.name, videos = videos, labels = Series.labels(videos),
+                    title = torrent.name, files = files, picking = picking || videos.isEmpty(),
+                    // The only file there is must be the one.
+                    picked = files.singleOrNull()?.let { only -> setOf(only.index) }.orEmpty(),
+                    videos = videos, labels = Series.labels(videos),
                     seen = history.seen(torrent.id, videos), next = history.next(torrent.id, videos)?.index,
                 )
             }
+        }
+    }
+
+    /** Changes between the list of videos to watch and all the files, to download. */
+    fun pickFiles(picking: Boolean) = update { it.copy(picking = picking) }
+
+    fun pick(indexes: Set<Int>, wanted: Boolean) = update { it.copy(picked = if (wanted) it.picked + indexes else it.picked - indexes) }
+
+    /** The files that were picked, ready to be downloaded. */
+    fun picked(): List<Save> {
+        val torrent = browsingId?.let(engine::current) ?: return emptyList()
+        val browsing = state.value.browsing ?: return emptyList()
+        return browsing.files.filter { it.index in browsing.picked }.map {
+            // Files that come alone don't need a folder of their own.
+            val folder = if (browsing.files.size == 1) "" else "${torrent.name.replace('/', '_')}/${it.folder}".trim('/')
+            Save(Uri.parse("torrent://${torrent.id}/${it.index}"), it.name, it.size, torrent = torrent.name, folder = folder)
         }
     }
 
@@ -303,7 +346,7 @@ class Torrents(private val context: Context, private val log: ActivityLog, priva
         player.select(
             Video(
                 address(file), file.name, file.size, folder = torrent.name,
-                subtitles = subtitles.map { Subtitles.External(address(it), it.name) },
+                subtitles = subtitles.map { Subtitles.External(address(it), it.name) }, others = everything.size - 1,
             ),
         )
         // After selecting, so that the torrent is never without a use in between.
@@ -341,7 +384,7 @@ class Torrents(private val context: Context, private val log: ActivityLog, priva
 
     private fun refreshWatched(id: String) = mutableState.update { state ->
         val summary = history.summary(id) ?: return@update state
-        val videos = state.browsing?.videos
+        val videos = state.browsing?.videos?.ifEmpty { null }
         val browsing = if (id != browsingId || videos == null) state.browsing else {
             state.browsing.copy(seen = history.seen(id, videos), next = history.next(id, videos)?.index)
         }
@@ -353,6 +396,7 @@ class Torrents(private val context: Context, private val log: ActivityLog, priva
         if (player.state.value.now?.video?.torrentId == torrent.id) player.stop()
         mutableState.update { state -> state.copy(saved = state.saved - torrent) }
         history.forget(torrent.id)
+        kinds.edit().remove(torrent.id).apply()
         scope.launch {
             withContext(worker) { engine.delete(torrent.id) }
             refreshSaved()
@@ -364,22 +408,31 @@ class Torrents(private val context: Context, private val log: ActivityLog, priva
     // ---- For the player, off the main thread ----
 
     /**
-     * Lets a video or subtitle file inside a torrent be read. What isn't here yet is waited for.
-     * There has to be room for this many [copies] of it. If it isn't to come [first], it leaves alone
-     * whichever other video in the torrent is being downloaded.
+     * Lets a file inside a torrent be read. What isn't here yet is waited for. If it is [toKeep], there
+     * has to be room for a copy as well. If it isn't to come [first], it leaves alone whichever other
+     * file in the torrent is being downloaded. Subtitles for a video always do.
      */
-    fun source(uri: Uri, copies: Int = 1, first: Boolean = true): Streamer.StreamedFile {
-        val id = uri.torrentId ?: throw MediaException("That video isn't in a torrent.")
+    fun source(uri: Uri, toKeep: Boolean = false, first: Boolean = true): Streamer.StreamedFile {
+        val id = uri.torrentId ?: throw MediaException("That file isn't in a torrent.")
         val torrent = engine.openSaved(id)
         val index = uri.lastPathSegment?.toIntOrNull()
-        val file = torrent.files?.firstOrNull { it.index == index } ?: throw MediaException("That video isn't in the torrent any more.")
-        val stream = torrent.stream(file, main = file.isVideo && first)
-        if (file.isVideo) {
+        val file = torrent.files?.firstOrNull { it.index == index } ?: throw MediaException("That file isn't in the torrent any more.")
+        val stream = torrent.stream(file, main = first && (file.isVideo || toKeep))
+        if (file.isVideo || toKeep) {
             streams[uri] = stream
-            val needed = stream.missingBytes + stream.size * (copies - 1) + ROOM_TO_SPARE - folder.usableSpace
-            if (needed > 0) throw MediaException("Your phone needs another ${maxOf(1, needed / 1_000_000)} MB free for this video.")
+            val needed = stream.missingBytes + (if (toKeep) stream.size else 0) + ROOM_TO_SPARE - folder.usableSpace
+            if (needed > 0) throw MediaException("Your phone needs another ${maxOf(1, needed / 1_000_000)} MB free for this ${if (file.isVideo) "video" else "file"}.")
         }
         return stream
+    }
+
+    /** Has other files from the same torrent come along with the one at [uri]. Gives how much of each is here. */
+    fun queue(uri: Uri, others: List<Uri>): Map<Uri, Double> {
+        val torrent = uri.torrentId?.let(engine::current) ?: return emptyMap()
+        val files = torrent.files.orEmpty().associateBy { it.index }
+        val wanted = others.mapNotNull { other -> other.lastPathSegment?.toIntOrNull()?.let(files::get)?.takeIf { it.size > 0 }?.let { other to it } }
+        torrent.queue(wanted.map { it.second })
+        return wanted.associate { (other, file) -> other to torrent.stream(file, main = false).progress }
     }
 
     fun figures(uri: Uri): Figures = uri.torrentId?.let(engine::current)?.figures() ?: Figures(0, 0)

@@ -11,6 +11,9 @@ adb shell am start -W -n "$APP/.MainActivity" > /dev/null
 
 wait_for 'text="Paste"' || exit 1
 show_screen
+tap 'text="Downloads"'
+wait_for 'Nothing here yet' || exit 1
+show_screen
 tap 'text="On this phone"'
 wait_for 'text="Allow access"' || exit 1
 tap 'text="Allow access"'

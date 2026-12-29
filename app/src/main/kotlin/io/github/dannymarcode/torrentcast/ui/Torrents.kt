@@ -20,8 +20,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -46,8 +46,7 @@ import io.github.dannymarcode.torrentcast.Download
 import io.github.dannymarcode.torrentcast.NowPlaying
 import io.github.dannymarcode.torrentcast.Phase
 import io.github.dannymarcode.torrentcast.R
-import io.github.dannymarcode.torrentcast.Save
-import io.github.dannymarcode.torrentcast.SaveState
+import io.github.dannymarcode.torrentcast.Saves
 import io.github.dannymarcode.torrentcast.Seen
 import io.github.dannymarcode.torrentcast.Watched
 import io.github.dannymarcode.torrentcast.torrent.SavedTorrent
@@ -82,7 +81,8 @@ fun LinkBox(onOpen: (String) -> Unit) {
 
 @Composable
 fun SavedTorrentRow(
-    torrent: SavedTorrent, watched: Watched?, download: Download?, playing: NowPlaying?, actions: TorrentCastActions, onOpen: () -> Unit,
+    torrent: SavedTorrent, watched: Watched?, download: Download?, playing: NowPlaying?, actions: TorrentCastActions,
+    withoutVideos: Boolean, onOpen: () -> Unit,
 ) {
     var asking by remember { mutableStateOf(false) }
     Row(
@@ -92,7 +92,12 @@ fun SavedTorrentRow(
         Column(Modifier.weight(1f).padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(torrent.name, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyLarge)
             Text(
-                if (download != null) describe(download) else describe(watched, torrent.name), maxLines = 2, overflow = TextOverflow.Ellipsis,
+                when {
+                    download != null -> describe(download)
+                    withoutVideos -> "Files to download"
+                    else -> describe(watched, torrent.name)
+                },
+                maxLines = 2, overflow = TextOverflow.Ellipsis,
                 style = MaterialTheme.typography.bodyMedium,
                 color = if (download != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -133,54 +138,9 @@ fun SectionTitle(text: String) = Text(
     text, Modifier.padding(16.dp, 12.dp, 16.dp, 4.dp), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
 )
 
-/** A video being downloaded to keep. */
-@Composable
-fun SaveRow(save: Save, actions: TorrentCastActions) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f).padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            Text(save.title, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyLarge)
-            if (save.state == SaveState.COPYING) {
-                LinearProgressIndicator(Modifier.fillMaxWidth().padding(end = 12.dp))
-            } else {
-                LinearProgressIndicator({ save.progress.toFloat() }, Modifier.fillMaxWidth().padding(end = 12.dp), drawStopIndicator = {})
-            }
-            Text(
-                describe(save), style = MaterialTheme.typography.bodyMedium,
-                color = if (save.state == SaveState.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            if (save.needsWifi) MobileDataButton(save.missing) { actions.useMobileData(save.uri) }
-        }
-        if (save.isActive) {
-            IconButton({ actions.pauseSave(save) }) { Icon(painterResource(R.drawable.ic_pause), "Pause downloading ${save.title}") }
-        } else {
-            IconButton({ actions.resumeSave(save) }) { Icon(painterResource(R.drawable.ic_play), "Carry on downloading ${save.title}") }
-        }
-        IconButton({ actions.cancelSave(save) }) { Icon(painterResource(R.drawable.ic_close), "Cancel downloading ${save.title}") }
-    }
-}
-
-fun describe(save: Save): String {
-    val percent = "${(save.progress * 100).toInt()}%"
-    return when (save.state) {
-        SaveState.WAITING -> "Waiting its turn"
-        SaveState.COPYING -> "Adding it to your videos"
-        SaveState.PAUSED -> "Paused at $percent"
-        SaveState.FAILED -> save.message ?: "Something went wrong"
-        SaveState.DOWNLOADING -> {
-            val minutes = if (save.rate > 10_000) (save.size * (1 - save.progress) / save.rate / 60).toLong() + 1 else null
-            val left = when {
-                minutes == null -> null
-                minutes < 90 -> "$minutes min left"
-                else -> "${(minutes + 30) / 60} hours left"
-            }
-            save.message?.let { "$percent · $it" } ?: listOfNotNull("$percent of ${formatSize(save.size)}", speed(save.rate), left).joinToString(" · ")
-        }
-    }
-}
-
 /** What a torrent that was just opened contains, or how finding that out is going. */
 @Composable
-fun BrowsingDetails(browsing: Browsing, onChoose: (TorrentFile) -> Unit, onMark: (TorrentFile, Boolean) -> Unit, onCancel: () -> Unit) {
+fun BrowsingDetails(browsing: Browsing, actions: TorrentCastActions) {
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Text(
@@ -203,19 +163,23 @@ fun BrowsingDetails(browsing: Browsing, onChoose: (TorrentFile) -> Unit, onMark:
                     "This is taking a while. It may be that nobody is sharing it right now. You can keep waiting or try another link.",
                     Modifier.padding(horizontal = 24.dp), color = quiet,
                 )
-                TextButton(onCancel, Modifier.padding(horizontal = 12.dp)) { Text("Cancel") }
+                TextButton(actions.dismissTorrent, Modifier.padding(horizontal = 12.dp)) { Text("Cancel") }
             }
+            browsing.picking -> FilePicker(browsing, actions)
             else -> {
                 // Opens at the one to watch next, with the one before it in view.
                 val list = rememberLazyListState(maxOf(0, videos.indexOfFirst { it.index == browsing.next } - 1))
-                LazyColumn(state = list) {
+                LazyColumn(Modifier.weight(1f, fill = false), state = list) {
                     items(videos, key = { it.index }) { file ->
                         Episode(
                             file, browsing.labels[file.index], browsing.seen[file.index], isNext = file.index == browsing.next,
-                            onChoose = { onChoose(file) }, onMark = { onMark(file, it) },
+                            onChoose = { actions.chooseVideo(file) }, onMark = { actions.markWatched(file, it) },
                         )
                     }
                 }
+                if (Saves.isPossible) OutlinedButton(
+                    { actions.pickFiles(true) }, Modifier.fillMaxWidth().padding(horizontal = 24.dp).heightIn(min = 52.dp),
+                ) { Text("Choose files to download") }
             }
         }
     }
@@ -268,13 +232,13 @@ fun DownloadLine(download: Download?, onUseMobileData: () -> Unit) {
             describe(download), style = MaterialTheme.typography.bodyMedium,
             color = if (download.problem == null) quiet else MaterialTheme.colorScheme.error,
         )
-        if (download.needsWifi) MobileDataButton(download.missing, onUseMobileData)
+        if (download.needsWifi) MobileDataButton(download.missing, onConfirm = onUseMobileData)
     }
 }
 
 /** Offers to carry on without Wi-Fi, once someone has seen what it may cost them. */
 @Composable
-private fun MobileDataButton(missing: Long, onConfirm: () -> Unit) {
+fun MobileDataButton(missing: Long, what: String = "this video", onConfirm: () -> Unit) {
     var asking by remember { mutableStateOf(false) }
     TextButton({ asking = true }, contentPadding = PaddingValues(0.dp)) { Text("Use mobile data") }
     if (asking) AlertDialog(
@@ -283,7 +247,7 @@ private fun MobileDataButton(missing: Long, onConfirm: () -> Unit) {
         text = {
             Text(
                 "There is ${formatSize(missing)} left to download, and all of it could count towards your mobile plan. " +
-                    "This is only for this video.",
+                    "This is only for $what.",
             )
         },
         confirmButton = { TextButton({ asking = false; onConfirm() }) { Text("Use mobile data") } },
@@ -298,6 +262,6 @@ fun describe(download: Download): String = when {
         if (download.onMobileData) " · mobile data" else ""
 }
 
-private fun speed(rate: Long) = if (rate < 100_000) "${rate / 1000} KB/s" else "%.1f MB/s".format(Locale.ROOT, rate / 1e6)
+fun speed(rate: Long) = if (rate < 100_000) "${rate / 1000} KB/s" else "%.1f MB/s".format(Locale.ROOT, rate / 1e6)
 
 private fun peers(count: Int) = if (count == 1) "1 peer" else "$count peers"

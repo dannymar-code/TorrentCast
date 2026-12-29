@@ -11,7 +11,9 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.setContent
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.runtime.getValue
@@ -32,11 +34,14 @@ import io.github.dannymarcode.torrentcast.ui.TorrentCastTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class MainActivity : AppCompatActivity() {
     private var videos by mutableStateOf<List<Video>?>(null)
+    private var downloads by mutableStateOf<List<Downloaded>?>(null)
     private var canReadVideos by mutableStateOf(false)
     private var castButton: MediaRouteButton? = null
     private var onSubtitlesPicked: ((Subtitles.External) -> Unit)? = null
@@ -60,6 +65,7 @@ class MainActivity : AppCompatActivity() {
         afterNotificationQuestion?.invoke()
         afterNotificationQuestion = null
     }
+    private val askToDelete = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { refreshLibrary() }
     private val pickVideo = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(::openVideo)
     }
@@ -110,10 +116,25 @@ class MainActivity : AppCompatActivity() {
                     if (player.state.value.selection?.video == video) player.dismissSelection()
                 }
             },
-            useMobileData = torrents::allowMobileData,
-            pauseSave = saves::pause,
-            resumeSave = saves::resume,
-            cancelSave = saves::cancel,
+            watchOnMobileData = torrents::allowMobileData,
+            useMobileData = { files -> files.forEach { torrents.allowMobileData(it.uri) } },
+            pauseSaves = saves::pause,
+            resumeSaves = saves::resume,
+            cancelSaves = saves::cancel,
+            openFiles = torrents::openFiles,
+            pickFiles = torrents::pickFiles,
+            pick = torrents::pick,
+            downloadPicked = {
+                val files = torrents.picked()
+                askAboutNotificationsOnce {
+                    saves.add(files)
+                    torrents.dismiss()
+                }
+            },
+            openDownloaded = { start(Downloads.openIntent(this, it), "None of your apps can open this kind of file.") },
+            shareDownloaded = { start(Downloads.shareIntent(this, it), "That couldn't be shared. Try fewer files at once.") },
+            deleteDownloaded = ::deleteDownloaded,
+            openFilesApp = { start(Downloads.filesApp, "There is no app for looking at your files.") },
             markWatched = torrents::mark,
             tuck = torrents::tuck,
             untuck = torrents::untuck,
@@ -124,7 +145,7 @@ class MainActivity : AppCompatActivity() {
             val torrentsState by torrents.state.collectAsStateWithLifecycle()
             val kept by saves.state.collectAsStateWithLifecycle()
             TorrentCastTheme {
-                TorrentCastScreen(state, torrentsState, kept, videos, canReadVideos, actions) {
+                TorrentCastScreen(state, torrentsState, kept, videos, downloads, canReadVideos, actions) {
                     AndroidView(factory = { context ->
                         MediaRouteButton(context).also {
                             runCatching { CastButtonFactory.setUpMediaRouteButton(applicationContext, it) }
@@ -139,12 +160,19 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) { player.chooseDevice.collect { castButton?.performClick() } }
         }
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                saves.state.map { all -> all.count { !it.isDone } }.distinctUntilChanged().collect { refreshLibrary(waitMs = 300) }
+            }
+        }
         if (savedInstanceState == null) handle(intent)
     }
 
     override fun onStart() {
         super.onStart()
         contentResolver.registerContentObserver(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, libraryObserver)
+        // Notices when another app deletes something.
+        contentResolver.registerContentObserver(MediaStore.Files.getContentUri("external"), true, libraryObserver)
         refreshLibrary()
         // Picks up downloads that were cut off. The player has to exist first, as it says what is being watched.
         player
@@ -189,6 +217,23 @@ class MainActivity : AppCompatActivity() {
             delay(waitMs)
             // If Android is too busy to answer, what was there a moment ago is better than nothing.
             videos = withContext(Dispatchers.IO) { runCatching { Library.videos(this@MainActivity) }.getOrNull() } ?: videos.orEmpty()
+            downloads = withContext(Dispatchers.IO) { runCatching { Downloads.list(this@MainActivity) }.getOrNull() } ?: downloads.orEmpty()
+        }
+    }
+
+    private fun start(intent: Intent, otherwise: String) {
+        runCatching { startActivity(intent) }.onFailure { Toast.makeText(this, otherwise, Toast.LENGTH_LONG).show() }
+    }
+
+    private fun deleteDownloaded(files: List<Downloaded>) {
+        val uris = files.map { it.uri }
+        if (player.state.value.now?.video?.uri in uris) player.stop()
+        if (player.state.value.selection?.video?.uri in uris) player.dismissSelection()
+        lifecycleScope.launch {
+            val question = withContext(Dispatchers.IO) { runCatching { Downloads.delete(this@MainActivity, files) } }
+            question.onSuccess { if (it != null) askToDelete.launch(IntentSenderRequest.Builder(it).build()) }
+                .onFailure { Toast.makeText(this@MainActivity, "That couldn't be deleted.", Toast.LENGTH_LONG).show() }
+            refreshLibrary()
         }
     }
 

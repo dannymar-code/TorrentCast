@@ -16,7 +16,8 @@ fun formatTime(ms: Long): String {
 
 fun formatSize(bytes: Long): String = when {
     bytes >= 1_000_000_000 -> "%.1f GB".format(Locale.ROOT, bytes / 1e9)
-    else -> "${(bytes / 1_000_000).coerceAtLeast(1)} MB"
+    bytes >= 1_000_000 -> "${bytes / 1_000_000} MB"
+    else -> "${(bytes + 999) / 1000} KB"
 }
 
 private fun language(code: String): String? {

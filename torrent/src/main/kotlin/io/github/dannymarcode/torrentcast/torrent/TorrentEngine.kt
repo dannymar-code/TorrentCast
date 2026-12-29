@@ -353,6 +353,23 @@ class TorrentEngine(
             }
         }
 
+        /** Has these [files] downloaded alongside and after the main one. Empty ones have nothing to download. */
+        fun queue(files: List<TorrentFile>) {
+            waitUntilChecked()
+            synchronized(this) {
+                val wanted = files.filter { it.size > 0 }
+                val new = wanted.filter { it.index !in streams }
+                if (new.isNotEmpty()) {
+                    synchronized(gate) {
+                        if (ended) return
+                        handle.prioritizeFiles(only(offsets.size, streams.keys + new.map { it.index }))
+                    }
+                    new.forEach { streams[it.index] = streamer.file(offsets[it.index], it.size, isMain = false) }
+                }
+                streamer.queue(wanted.mapNotNull { streams[it.index] })
+            }
+        }
+
         /** After opening, the client looks at what is already on the phone. */
         private fun waitUntilChecked() {
             while (true) {
