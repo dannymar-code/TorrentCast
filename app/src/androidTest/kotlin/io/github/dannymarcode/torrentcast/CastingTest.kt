@@ -443,6 +443,9 @@ class CastingTest {
                 Thread.sleep(200)
             }
         }
+        // The emulator's home screen likes to freeze and say so on top of everything. If this app did, the test would fail anyway.
+        instrumentation.uiAutomation.executeShellCommand("settings put global hide_error_dialogs 1").close()
+        instrumentation.uiAutomation.executeShellCommand("am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS").close()
         try {
             instrumentation.uiAutomation.executeShellCommand("svc wifi disable").close()
             waitForNetwork(false)
@@ -477,6 +480,7 @@ class CastingTest {
             waitForNetwork(true)
             waitForSaves("the next to go on by itself") { it.isEmpty() }
         } finally {
+            instrumentation.uiAutomation.executeShellCommand("settings delete global hide_error_dialogs").close()
             instrumentation.uiAutomation.executeShellCommand("svc wifi enable").close()
             waitForNetwork(true)
         }
