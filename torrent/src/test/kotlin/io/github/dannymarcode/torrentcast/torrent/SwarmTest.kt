@@ -329,9 +329,13 @@ class SwarmTest {
         val files = TorrentFile.inOrder(torrent.files!!)
         val begun = System.nanoTime()
         files.forEachIndexed { n, file ->
+            val t0 = System.nanoTime()
             val stream = torrent.stream(file)
+            val t1 = System.nanoTime()
             torrent.queue(files.drop(n + 1).take(40))
+            val t2 = System.nanoTime()
             assertArrayEquals(file.name, originals.getValue(file.name).readBytes(), stream.bytes(0, stream.size.toInt()))
+            println("TIME $n stream %d queue %d read %d ms; peers %s".format((t1 - t0) / 1000000, (t2 - t1) / 1000000, (System.nanoTime() - t2) / 1000000, torrent.figures()))
         }
         val took = (System.nanoTime() - begun) / 1e9
         println("60 files took %.1f s".format(took))
